@@ -1269,7 +1269,11 @@ def oauth_waiter() -> None:
         if not _login_from_token(rec[0]):
             return
         flash("Đăng nhập thành công!", "👋")
-        go({"admin": "admin", "staff": "staff"}.get(ss.user["role"], "home"))
+        dest = {"admin": "admin", "staff": "staff"}.get(ss.user["role"])
+        if dest:
+            go(dest)
+        elif ss.page == "auth":
+            go("home")  # đang ở trang đăng nhập thì về trang chủ; đang ở trang khác (giỏ hàng, game...) thì ở nguyên đó
     st.rerun()
 
 
@@ -1290,6 +1294,74 @@ def oauth_popup_js() -> str:
         "if(win){e.preventDefault();"
         "P.document.cookie='"+_OAUTH_POPUP_COOKIE+"='+P.__lpN+'; path=/; max-age=300; SameSite=Lax'+(P.location.protocol==='https:'?'; Secure':'');"
         "try{win.focus();}catch(err){}}"
+        "},true);}"
+    )
+
+
+# ---------- Game mở trong cửa sổ con (popup) và trả phiên đăng nhập về cửa sổ chính ----------
+GAME_QP, GAME_HOST_QP = "gw", "gh"  # ?gw=1&gh=<nonce cửa sổ chính>: đây là cửa sổ game; gh = cửa sổ chính sẽ nhận lại phiên đăng nhập
+
+
+def init_game_popup() -> None:
+    """Gọi ngay sau restore_session(): nhận biết cửa sổ game (popup) qua ?gw=1 và nhớ nonce của cửa sổ chính."""
+    if ss.get("_gw_checked"):
+        return
+    ss._gw_checked = True
+    if str(st.query_params.get(GAME_QP, "") or "") == "1":
+        ss._gw = True
+        ss._gw_host = re.sub(r"[^0-9a-f]", "", str(st.query_params.get(GAME_HOST_QP, "") or "").lower())[:48]
+        ss._gw_boot_user = ss.user["username"] if ss.user else None  # đã đăng nhập sẵn lúc mở popup thì không cần trả phiên về
+
+
+def game_popup_handoff() -> None:
+    """Cửa sổ game: người chơi vừa đăng nhập TRONG popup thì gửi token về cửa sổ chính (cửa sổ chính đang chờ qua oauth_waiter)."""
+    if not (ss.get("_gw") and ss.get("_gw_host") and ss.user and ss.get("auth_token")):
+        return
+    if ss.get("_gw_boot_user") or ss.get("_gw_sent") == ss.auth_token:
+        return
+    _oauth_store()["handoff"][ss._gw_host] = (ss.auth_token, time.time())
+    ss._gw_sent = ss.auth_token
+
+
+def _game_wait_cb() -> None:
+    """Nút ẩn do JS bấm sau khi mở popup cho khách chưa đăng nhập: bật chế độ chờ phiên từ cửa sổ game."""
+    ss._await_login = time.time()
+
+
+def _gw_close_cb() -> None:
+    ss._gw_close = True
+
+
+def _game_login_cb() -> None:
+    ss["login_return"] = "game"  # đăng nhập xong quay lại đúng trang game
+    go("auth", None, "login")
+
+
+def game_popup_js() -> str:
+    """JS cho nút/banner game: máy tính mở game ở cửa sổ con (tái dùng cùng một cửa sổ); điện thoại hoặc bị chặn pop-up thì chơi ngay trong trang."""
+    if ss.get("_gw"):
+        js = "try{P.name='lp_game';}catch(e){}"
+        if ss.pop("_gw_close", False):
+            js += "setTimeout(function(){try{P.close();}catch(e){}},150);"
+        return js
+    tok = ss.get("auth_token") if ss.user else ""
+    cfg = json.dumps({"n": _my_nonce(), "t": tok or ""})
+    return (
+        f"P.__lpG={cfg};"
+        "if(!P.__lpGB){P.__lpGB=true;"
+        "P.document.addEventListener('click',function(e){"
+        "const el=e.target&&e.target.closest?e.target.closest(\"[class*='st-key-gopen_'],.lp-gb\"):null;if(!el)return;"
+        "const G=P.__lpG;if(!G)return;"
+        "const banner=el.classList.contains('lp-gb');"
+        "const press=function(k){setTimeout(function(){const b=P.document.querySelector('.st-key-'+k+' button');if(b){b.click();}},30);};"
+        "let win=null;"
+        "if(!/Android|iPhone|iPad|iPod|Mobile/i.test(P.navigator.userAgent)){"
+        "const w=Math.min(1120,P.screen.availWidth-40),h=Math.min(920,P.screen.availHeight-60);"
+        "const l=Math.max(0,Math.round((P.screen.availWidth-w)/2)),t=Math.max(0,Math.round((P.screen.availHeight-h)/2));"
+        "const u=P.location.pathname+'?p=game&gw=1&gh='+encodeURIComponent(G.n)+(G.t?'&s='+encodeURIComponent(G.t):'');"
+        "try{win=P.open(u,'lp_game','popup=yes,width='+w+',height='+h+',left='+l+',top='+t);}catch(err){}}"
+        "if(win){e.preventDefault();e.stopPropagation();try{win.focus();}catch(err){}if(!G.t){press('lp_game_wait');}}"
+        "else if(banner){e.preventDefault();press('lp_game_same');}"
         "},true);}"
     )
 
@@ -1374,6 +1446,8 @@ def sync_page_url() -> str:
         del qp[SESSION_QP]
     ss._url_key = _url_key(page, detail)
     qs = "?p=" + quote(str(page)) + (f"&d={int(detail)}" if detail is not None else "") + (f"&{SESSION_QP}={quote(tok)}" if tok else "")
+    if ss.get("_gw"):
+        qs += f"&{GAME_QP}=1&{GAME_HOST_QP}={quote(str(ss.get('_gw_host') or ''))}"
     return (
         "const L=P.__lp=P.__lp||{};"
         "const kOf=function(s){const u=new URLSearchParams(s);return (u.get('p')||'')+'|'+(u.get('d')||'');};"
@@ -3549,6 +3623,63 @@ a.lp-tel:hover{transform:translateY(-2px);box-shadow:0 8px 22px rgba(34,197,94,.
   [class*='st-key-card_']{animation:none!important;}
 }
 """
+CSS_GAME = """
+/* ===== Banner game bắn chim (trang chủ) ===== */
+.lp-gbwrap{margin:6px 0 22px;}
+a.lp-gb{position:relative;display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);align-items:center;gap:20px;
+  padding:46px 38px 58px;min-height:214px;border-radius:26px;overflow:hidden;isolation:isolate;cursor:pointer;
+  text-decoration:none!important;color:#16324f!important;
+  background:linear-gradient(180deg,#7fcdf2 0%,#b6e0f4 54%,#fde6c4 100%);
+  box-shadow:0 22px 60px -20px rgba(76,201,240,.6),0 0 0 1px rgba(255,255,255,.45) inset;transition:box-shadow .25s,transform .25s;}
+a.lp-gb:hover{box-shadow:0 28px 70px -18px rgba(76,201,240,.85),0 0 0 1px rgba(255,255,255,.6) inset;transform:translateY(-2px);}
+a.lp-gb:focus-visible{outline:3px solid #fff;outline-offset:3px;}
+a.lp-gb::before{content:"";position:absolute;z-index:-1;right:33%;top:-58px;width:132px;height:132px;border-radius:50%;background:#ffd166;
+  box-shadow:0 0 0 22px rgba(255,255,255,.26),0 0 0 50px rgba(255,255,255,.12);}
+a.lp-gb::after{content:"";position:absolute;z-index:1;left:0;right:0;bottom:0;height:46px;pointer-events:none;
+  background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1200 60' preserveAspectRatio='none'%3E%3Cpath d='M0 34Q150 6 320 30T640 26T960 32T1200 22V60H0Z' fill='%2386c97f'/%3E%3Cpath d='M0 46Q200 28 420 44T820 42T1200 40V60H0Z' fill='%234fa66a'/%3E%3C/svg%3E") bottom/100% 100% no-repeat;}
+.lp-gb-sky{position:absolute;inset:0;z-index:0;pointer-events:none;overflow:hidden;}
+.lp-gb-fl{position:absolute;left:0;width:100%;top:var(--y);animation:lp-gb-fly var(--d) linear infinite;animation-delay:var(--dl);}
+.lp-gb-bird{display:block;width:var(--s);height:auto;color:var(--c);animation:lp-gb-bob 2.6s ease-in-out infinite alternate;}
+.lp-gb-bird .wing{transform-box:fill-box;transform-origin:50% 100%;animation:lp-gb-flap .42s ease-in-out infinite alternate;}
+@keyframes lp-gb-fly{from{transform:translateX(-12%)}to{transform:translateX(112%)}}
+@keyframes lp-gb-bob{from{transform:translateY(-5px)}to{transform:translateY(7px)}}
+@keyframes lp-gb-flap{from{transform:scaleY(1)}to{transform:scaleY(.3)}}
+.lp-gb-txt{position:relative;z-index:2;}
+.lp-gb-h{font-family:var(--f-disp)!important;font-weight:900;font-size:clamp(1.7rem,2.9vw,2.6rem);line-height:1.08;letter-spacing:-.01em;margin:0 0 8px;color:#12304d!important;}
+.lp-gb-p{font-size:1.02rem;font-weight:600;line-height:1.45;margin:0 0 16px;max-width:46ch;color:#24425f!important;}
+.lp-gb-row{display:flex;align-items:center;gap:16px;flex-wrap:wrap;}
+.lp-gb-cta{display:inline-block;background:#d43a22;color:#fff!important;font-weight:800;font-size:1.06rem;padding:11px 28px;border-radius:14px;
+  box-shadow:0 6px 0 #9f2a17,0 14px 24px rgba(212,58,34,.35);transition:transform .15s,box-shadow .15s;}
+a.lp-gb:hover .lp-gb-cta{transform:translateY(2px);box-shadow:0 4px 0 #9f2a17,0 10px 20px rgba(212,58,34,.35);}
+.lp-gb-hint{font-size:.9rem;font-weight:700;color:#2f5476!important;}
+.lp-gb-tk{position:relative;z-index:2;justify-self:end;display:flex;max-width:100%;transform:rotate(-2.5deg);filter:drop-shadow(0 14px 18px rgba(22,50,79,.28));}
+.lp-gb-tk .tk-main{display:grid;gap:2px;padding:16px 26px 16px 32px;border-radius:16px 0 0 16px;
+  background:radial-gradient(circle at 0 50%,transparent 10px,#fffdf8 10.5px);}
+.lp-gb-tk .tk-main small{font-weight:700;font-size:.82rem;color:#4a6784!important;}
+.lp-gb-tk .tk-main b{font-family:var(--f-disp)!important;font-size:2.7rem;line-height:1.02;font-weight:900;color:#d43a22!important;}
+.lp-gb-tk .tk-main span{font-weight:700;font-size:.92rem;color:#16324f!important;}
+.lp-gb-tk .tk-stub{display:grid;align-content:center;justify-items:center;text-align:center;min-width:96px;padding:16px 24px 16px 20px;
+  border-left:2px dashed rgba(22,50,79,.28);border-radius:0 16px 16px 0;background:radial-gradient(circle at 100% 50%,transparent 10px,#fff1d6 10.5px);}
+.lp-gb-tk .tk-stub b{font-family:var(--f-disp)!important;font-size:1.55rem;line-height:1.05;font-weight:900;color:#16324f!important;}
+.lp-gb-tk .tk-stub span{font-size:.8rem;font-weight:700;color:#4a6784!important;}
+@media (max-width:820px){
+  a.lp-gb{grid-template-columns:1fr;gap:16px;padding:70px 20px 62px;}
+  .lp-gb-fl:nth-child(1){top:8px!important;}.lp-gb-fl:nth-child(2){top:30px!important;}.lp-gb-fl:nth-child(3){top:2px!important;}
+  .lp-gb-tk{justify-self:start;transform:rotate(-1.5deg);}
+  a.lp-gb::before{right:-30px;}
+}
+@media (prefers-reduced-motion:reduce){
+  .lp-gb-fl{animation:none!important;transform:translateX(var(--x0))!important;}
+  .lp-gb-bird,.lp-gb-bird .wing{animation:none!important;}
+}
+"""
+
+# Cửa sổ game (popup): ẩn thanh đầu trang & chân trang của cửa hàng, chỉ giữ nội dung game
+CSS_GAME_POPUP = """
+.st-key-topbar,.st-key-mtopbar,.st-key-mtools,.lp-footer{display:none!important;}
+.block-container{padding-top:1.2rem!important;}
+"""
+
 CSS_FIX = """
 /* ===== SỬA LỖI GIAO DIỆN (v2) ===== */
 
@@ -3751,7 +3882,7 @@ CSS_MOBILE = """
 [class*='st-key-cartrow_'],[class*='st-key-summary'],[data-testid='stForm'],[data-testid='stMetric']{animation:none!important;}
 *{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;}
 """
-st.markdown(f"<style>{CSS}{CSS_FIX}{_confetti_css()}{CSS_MOBILE if IS_MOBILE else ''}</style>", unsafe_allow_html=True)
+st.markdown(f"<style>{CSS}{CSS_GAME}{CSS_FIX}{_confetti_css()}{CSS_MOBILE if IS_MOBILE else ''}</style>", unsafe_allow_html=True)
 
 # =====================================================
 # 6. KHỞI TẠO & NẠP DỮ LIỆU
@@ -3764,6 +3895,7 @@ except Exception as exc:
 
 sync_local_images_to_storage()
 restore_session()
+init_game_popup()
 restore_page()
 apply_browser_nav()
 handle_oauth_callback()
@@ -3773,6 +3905,10 @@ if ss.get("_oauth_popup") or ss.get("_oauth_popup_fail"):
 handle_nav_query()
 enforce_account_status()
 route_guard()
+if ss.get("_gw"):  # cửa sổ game: chỉ cho ở trang game / đăng nhập / thỏa thuận
+    if ss.page not in ("game", "auth", "terms"):
+        ss.page = "game"
+    st.markdown(f"<style>{CSS_GAME_POPUP}</style>", unsafe_allow_html=True)
 laptops = load_laptops()
 reviews = read_csv(F_REV, REV_COLS)
 orders = read_csv(F_ORD, ORD_COLS)
@@ -3897,14 +4033,14 @@ with (contextlib.nullcontext() if IS_MOBILE else st.container(key="topbar")):
                 st.button("👤 Trang tài khoản cá nhân", key="nav_account", type="primary", on_click=go, args=("auth",), use_container_width=True)
                 if not is_admin_logged:
                     st.button("💳 Nạp tiền vào tài khoản", key="nav_topup", on_click=go, args=("auth",), use_container_width=True)
-                    st.button("🎯 Chơi bắn chim", key="nav_game", on_click=go, args=("game",), use_container_width=True)
+                    st.button("🎯 Chơi bắn chim", key="gopen_nav", on_click=go, args=("game",), use_container_width=True)
             st.button("🚪 Đăng xuất", key="nav_logout", on_click=logout, use_container_width=True)
     else:
         with c_auth.popover("👤 Tôi" if IS_MOBILE else "👤 Tài khoản", use_container_width=True):
             st.markdown("**Chào mừng đến LAPTOP HCMUS**  \nĐăng nhập hoặc tạo tài khoản mới để mua hàng và nạp tiền.")
             st.button("🔑 Đăng nhập", key="nav_login_opt", type="primary", on_click=go, args=("auth", None, "login"), use_container_width=True)
             st.button("📝 Đăng ký tài khoản mới", key="nav_reg_opt", on_click=go, args=("auth", None, "register"), use_container_width=True)
-            st.button("🎯 Chơi bắn chim", key="nav_game_guest", on_click=go, args=("game",), use_container_width=True)
+            st.button("🎯 Chơi bắn chim", key="gopen_nav_guest", on_click=go, args=("game",), use_container_width=True)
 
     if c_admin is not None and portal_page and not is_staff_logged:
         on_portal = ss.page in ("admin", "staff")
@@ -4042,10 +4178,76 @@ HOME_STEP_MOBILE, HOME_STEP_DESKTOP = 6, 24
 QUICK_CATS = [("Tất cả", "✨ Tất cả"), ("Laptop Gaming", "🎮 Gaming"), ("MacBook M5", "🍎 MacBook"), ("Văn phòng / Ultrabook", "💼 Văn phòng")]
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def _game_banner_offer() -> dict:
+    """Voucher hấp dẫn nhất đang còn trong shop game (để banner hiện số thật, không bịa)."""
+    items = game_shop_open()
+    if not items:
+        return {}
+    best = max(items, key=lambda r: (float(r.get("discount") or 0), -int(r.get("cost") or 0)))
+    return {"disc": float(best.get("discount") or 0), "cost": int(best.get("cost") or 0), "cap": int(best.get("max_discount") or 0)}
+
+
+_BIRD_SVG = (
+    '<svg class="lp-gb-bird" viewBox="0 0 64 36" aria-hidden="true">'
+    '<path d="M4 8 18 17 5 25Z" fill="currentColor" stroke="rgba(0,0,0,.35)" stroke-width="1.5" stroke-linejoin="round"/>'
+    '<ellipse cx="28" cy="19" rx="19" ry="12" fill="currentColor" stroke="rgba(0,0,0,.35)" stroke-width="1.5"/>'
+    '<circle cx="47" cy="12" r="8.5" fill="currentColor" stroke="rgba(0,0,0,.35)" stroke-width="1.5"/>'
+    '<path d="M54 8 63 12 54 15Z" fill="#ff9f1c" stroke="rgba(0,0,0,.35)" stroke-width="1.5" stroke-linejoin="round"/>'
+    '<circle cx="50" cy="10.5" r="2.6" fill="#fff"/><circle cx="51" cy="10.5" r="1.3" fill="#111"/>'
+    '<ellipse class="wing" cx="24" cy="16" rx="12" ry="4.5" fill="rgba(255,255,255,.6)" stroke="rgba(0,0,0,.3)" stroke-width="1.2"/>'
+    "</svg>"
+)
+
+
+def _bird_svg(size: int, color: str) -> str:
+    return _BIRD_SVG.replace('class="lp-gb-bird"', f'class="lp-gb-bird" style="--s:{size}px;--c:{color}"')
+
+
+def _bird_svg(size: int, color: str) -> str:
+    return _BIRD_SVG.replace('class="lp-gb-bird"', f'class="lp-gb-bird" style="--s:{size}px;--c:{color}"')
+
+
+def game_banner() -> None:
+    """Banner khuyến mãi game ở trang chủ. Bấm vào: máy tính mở game ở cửa sổ con, điện thoại mở ngay trong trang."""
+    o = _game_banner_offer()
+    if o:
+        big = f"-{pct_text(o['disc'])}%"
+        sub = f"tối đa {vnd(o['cap'])}" if o["cap"] else "cho đơn laptop"
+        stub_n, stub_t = f"{o['cost']:,}".replace(",", "."), "điểm"
+    else:
+        big, sub, stub_n, stub_t = "Voucher", "giảm giá cho đơn laptop", "Đổi", "bằng điểm"
+    # (cỡ chim, màu, độ cao, thời gian bay, độ trễ, vị trí khi tắt chuyển động): đúng 3 loại chim 100 / 50 / 30 điểm của game
+    flock = [(40, "#ff5d5d", "9%", "17s", "-3s", "70%"), (54, "#ffc233", "17%", "23s", "-12s", "28%"), (72, "#5b8def", "4%", "30s", "-21s", "46%")]
+    birds = "".join(
+        f'<div class="lp-gb-fl" style="--y:{y};--d:{d};--dl:{dl};--x0:{x0}">{_bird_svg(sz, c)}</div>'
+        for sz, c, y, d, dl, x0 in flock
+    )
+    st.markdown(
+        H(f"""
+        <div class="lp-gbwrap">
+        <a class="lp-gb" href="?p=game" target="_top" aria-label="Chơi game bắn chim, đổi điểm lấy voucher giảm giá">
+          <div class="lp-gb-sky">{birds}</div>
+          <div class="lp-gb-txt">
+            <div class="lp-gb-h">Bắn chim lấy điểm, đổi voucher laptop</div>
+            <div class="lp-gb-p">Mỗi ván tích điểm theo từng con chim bắn trúng. Đủ điểm là đổi mã giảm giá, dùng ngay ở giỏ hàng.</div>
+            <div class="lp-gb-row"><span class="lp-gb-cta">Chơi ngay</span><span class="lp-gb-hint">Chim nhỏ 100 điểm, chim vừa 50, chim to 30</span></div>
+          </div>
+          <div class="lp-gb-tk">
+            <div class="tk-main"><small>Voucher đổi bằng điểm</small><b>{esc(big)}</b><span>{esc(sub)}</span></div>
+            <div class="tk-stub"><b>{esc(stub_n)}</b><span>{esc(stub_t)}</span></div>
+          </div>
+        </a>
+        </div>
+        """),
+        unsafe_allow_html=True,
+    )
+
+
 def page_home() -> None:
     hero()
     if not (is_admin_logged or is_staff_logged):
-        st.button("🎯 Chơi bắn chim · tích điểm đổi voucher giảm giá", key="home_game", on_click=go, args=("game",), use_container_width=True)
+        game_banner()
     df = filter_laptops()
     with st.container(key="quickcats"):
         qc = st.columns([1, 1, 1, 1.25, 3.5])
@@ -4872,6 +5074,7 @@ def admin_shell(badges: dict, nav_def=None, sections=None, tab_key: str = "admin
 STAFF_NAV = [
     ("Nạp tiền", [(0, "📥", "Xử lý đơn"), (1, "📒", "Sao kê cá nhân")]),
     ("Sản phẩm", [(2, "➕", "Thêm sản phẩm"), (3, "✏️", "Sửa sản phẩm"), (4, "🤖", "So sánh giá (AI)")]),
+    ("Game", [(5, "🎯", "Game bắn chim")]),
 ]
 STAFF_NAV_ADMIN = [
     ("Nạp tiền", [(0, "📥", "Xử lý đơn"), (1, "📒", "Sao kê cá nhân")]),
@@ -4883,6 +5086,7 @@ STAFF_SECTIONS = {
     2: ("➕", "Thêm sản phẩm", "Đề xuất sản phẩm mới, Admin sẽ duyệt trước khi đưa lên kho.", "cyan"),
     3: ("✏️", "Sửa sản phẩm", "Gửi yêu cầu chỉnh sửa thông tin, giá hoặc mã SKU; Admin duyệt rồi mới cập nhật.", "violet"),
     4: ("🤖", "So sánh giá (AI)", "Nhập giá đối thủ (kèm link nguồn) để AI tư vấn trả lời chính xác.", "cyan"),
+    5: ("🎯", "Game bắn chim", "Gói bán lượt chơi, voucher đổi bằng điểm, mã tặng lượt và nhật ký giao dịch game.", "violet"),
 }
 STAFF_SECTIONS_ADMIN = {
     **{k: STAFF_SECTIONS[k] for k in (0, 1)},
@@ -5009,6 +5213,8 @@ def page_staff() -> None:
             staff_edit_tab()
         for _ in lazy_pane(tabs[4], "staff_tab", 4):
             admin_compare_tab()
+        for _ in lazy_pane(tabs[5], "staff_tab", 5):
+            admin_game_tab()
     if role == "admin":
         for _ in lazy_pane(tabs[2], "staff_tab", 2):
             st.subheader("🔐 Đổi mật khẩu")
@@ -6288,14 +6494,22 @@ def _game_mine_tab(uname: str) -> None:
             c1.markdown(f"**{esc(r['title'])}**  \n{esc(game_voucher_desc(r))}")
             c2.markdown("✅ Đã dùng" if r.get("used_at") else "🟢 Chưa dùng")
             st.code(r["voucher_code"], language=None)
-    st.button("🛒 Tới giỏ hàng để dùng voucher", key="g_to_cart", type="primary", on_click=go, args=("cart",))
+    if ss.get("_gw"):
+        st.info("Mã đã gắn với tài khoản của bạn. Đóng cửa sổ game, vào Giỏ hàng ở cửa hàng và nhập mã vào ô “Mã giảm giá”.")
+    else:
+        st.button("🛒 Tới giỏ hàng để dùng voucher", key="g_to_cart", type="primary", on_click=go, args=("cart",))
 
 
 def page_game() -> None:
-    st.title("🎯 Bắn chim · Đổi voucher")
+    if ss.get("_gw"):
+        _t1, _t2 = st.columns([5, 1.3], vertical_alignment="center")
+        _t1.title("🎯 Bắn chim · Đổi voucher")
+        _t2.button("✖ Đóng cửa sổ", key="gw_close", on_click=_gw_close_cb, use_container_width=True)
+    else:
+        st.title("🎯 Bắn chim · Đổi voucher")
     if not ss.user:
         st.info("Đăng nhập để mua lượt chơi, tích điểm và đổi voucher giảm giá cho đơn laptop.")
-        st.button("🔑 Đăng nhập để chơi", key="game_login", type="primary", on_click=go, args=("auth", None, "login"))
+        st.button("🔑 Đăng nhập để chơi", key="game_login", type="primary", on_click=_game_login_cb)
         return
     if ss.user["role"] != "user":
         st.info("Trò chơi chỉ dành cho tài khoản khách hàng.")
@@ -6327,6 +6541,15 @@ def page_game() -> None:
 
 
 # ---------- Quản trị game (tab Admin → 🎯 Game bắn chim) ----------
+def _game_staff_log(action: str, note: str = "") -> None:
+    """Staff quản lý game thì ghi lại vào nhật ký thao tác để Admin kiểm tra."""
+    if ss.user and ss.user["role"] == "staff":
+        try:
+            add_log(ss.user["username"], f"Game: {action}", "", "", "", note)
+        except Exception:
+            pass
+
+
 def _game_save_edits(table: str, old: pd.DataFrame, new: pd.DataFrame, key: str = "id") -> int:
     """Ghi các dòng đã sửa trong st.data_editor lên Supabase (chỉ các cột thực sự đổi). Trả về số dòng đã cập nhật."""
     clean = lambda r: {k: _clean_db_value(v) for k, v in r.items()}
@@ -6341,6 +6564,8 @@ def _game_save_edits(table: str, old: pd.DataFrame, new: pd.DataFrame, key: str 
         if fields:
             get_supabase().table(table).update(fields).eq(key, rec[key]).execute()
             n += 1
+    if n:
+        _game_staff_log(f"Sửa {table}", f"{n} dòng")
     return n
 
 
@@ -6389,6 +6614,7 @@ def admin_game_tab() -> None:
                 else:
                     db.table("game_packages").insert({"title": t.strip(), "shots": int(s), "price": int(p), "sort_order": len(pkgs) + 1}).execute()
                     game_packages.clear()
+                    _game_staff_log("Thêm gói lượt", t.strip())
                     flash("Đã thêm gói.", "✅")
                     st.rerun()
 
@@ -6439,6 +6665,7 @@ def admin_game_tab() -> None:
                         i += 1
                     try:
                         db.table("game_shop").insert(new).execute()
+                        _game_staff_log("Tạo voucher", f"{len(new)} mã, tiền tố {p}")
                         flash(f"Đã tạo {len(new)} voucher.", "✅")
                         st.rerun()
                     except Exception as exc:
@@ -6476,6 +6703,7 @@ def admin_game_tab() -> None:
                 else:
                     try:
                         db.table("game_codes").insert({"code": code, "shots": int(cs), "max_uses": int(cm), "note": cn.strip()}).execute()
+                        _game_staff_log("Tạo mã tặng lượt", code)
                         flash(f"Đã tạo mã {code}.", "✅")
                         st.rerun()
                     except Exception as exc:
@@ -6505,6 +6733,11 @@ PAGES = {
     "terms": page_terms,
     "game": page_game,
 }
+if ss.get("_gw"):
+    if ss.page != "game":
+        st.button("← Quay lại game", key="gw_back", on_click=go, args=("game",))
+elif ss.get("_await_login") and not ss.user and (ss.page != "auth" or not any(provider_ready(k) for k in PROVIDERS)):
+    oauth_waiter()  # chờ cửa sổ game (popup) đăng nhập xong để nhận lại phiên về cửa sổ này
 PAGES.get(ss.page, page_home)()
 
 st.markdown(
@@ -6539,9 +6772,12 @@ _POPOVER_JS = (
     "},true);}"
 )
 _cookie_js = sync_auth_cookie()
+game_popup_handoff()
 _hist_js = sync_page_url()
 # Nút ẩn: JS bấm vào đây khi người dùng Back/Forward để app đọc lại URL; khối ẩn chứa JS của app.
 with st.container(key="lpbridge"):
     st.button("nav", key="lp_nav_bridge")
+    st.button("gwait", key="lp_game_wait", on_click=_game_wait_cb)  # JS bấm sau khi mở popup game cho khách chưa đăng nhập
+    st.button("gsame", key="lp_game_same", on_click=go, args=("game",))  # JS bấm khi không mở được popup (điện thoại / bị chặn)
 with st.container(key="lpjs"):
-    _run_js(_cookie_js + _hist_js + _FX_JS + _POPOVER_JS + oauth_popup_js())
+    _run_js(_cookie_js + _hist_js + _FX_JS + _POPOVER_JS + oauth_popup_js() + game_popup_js())

@@ -658,31 +658,90 @@ def _thumb_uri(path: str, mtime: float, px: int = 64) -> str:
         return file_uri(Path(path))
 
 
+def _dilate4(b):
+    """Giãn vùng True ra 4 hướng 1 pixel (dùng để loang nền từ mép ảnh vào các kẽ hở)."""
+    d = b.copy()
+    d[1:, :] |= b[:-1, :]
+    d[:-1, :] |= b[1:, :]
+    d[:, 1:] |= b[:, :-1]
+    d[:, :-1] |= b[:, 1:]
+    return d
+
+
+def _detect_checker(rgb, opaque):
+    """Ảnh bị lưu kèm hình caro 'giả trong suốt' (2 màu xám/trắng xen kẽ)? Trả về mask các pixel caro, hoặc None."""
+    import numpy as np
+    neutral = (rgb.max(axis=2) - rgb.min(axis=2)) <= 20
+    sel = opaque & neutral
+    total = int(opaque.sum())
+    if total == 0 or not sel.any():
+        return None
+    g = rgb[..., 0]
+    hist = np.bincount((g[sel] // 8).astype(int), minlength=33).astype(float)
+    c1 = int(hist.argmax())
+    h2 = hist.copy()
+    h2[max(0, c1 - 1): c1 + 2] = 0  # bỏ các mức sáng sát màu thứ nhất
+    c2 = int(h2.argmax())
+    if hist[c1] < 0.02 * total or hist[c2] < 0.02 * total:
+        return None
+    m1 = sel & (np.abs(g - (c1 * 8 + 4)) <= 9)
+    m2 = sel & (np.abs(g - (c2 * 8 + 4)) <= 9)
+    pairs = int((m1[:, :-1] & m2[:, 1:]).sum() + (m2[:, :-1] & m1[:, 1:]).sum())
+    # caro thật: hai màu đổi chỗ liên tục theo hàng; nền trắng + bóng đổ thì gần như không
+    if pairs < 0.03 * int(m1.sum() + m2.sum()):
+        return None
+    return m1 | m2
+
+
+def _bg_mask(work):
+    """Mask nền cần xóa (True = nền) của ảnh RGBA đã thu nhỏ, hoặc None nếu giữ nguyên ảnh. (mask, độ_xói_viền)"""
+    import numpy as np
+    a = np.asarray(work).astype(np.int16)
+    rgb, opaque = a[..., :3], a[..., 3] >= 250
+    clear = ~opaque
+    checker = _detect_checker(rgb, opaque)
+    if checker is None and clear.mean() >= 0.02:
+        return None  # đã là ảnh cắt nền chuẩn
+    white = (rgb.min(axis=2) >= 230) & ((rgb.max(axis=2) - rgb.min(axis=2)) <= 26)
+    cand = white | clear
+    if checker is not None:
+        cand = cand | checker
+    bg = (
+        np.logical_and.accumulate(cand, axis=1)
+        | np.logical_and.accumulate(cand[:, ::-1], axis=1)[:, ::-1]
+        | np.logical_and.accumulate(cand, axis=0)
+        | np.logical_and.accumulate(cand[::-1], axis=0)[::-1]
+    )
+    if checker is not None:
+        # Loang nền vào các kẽ hở (giữa màn hình và thân máy, bản lề...) mà quét theo hàng/cột không tới được
+        for _ in range(400):
+            nxt = bg | (cand & _dilate4(bg))
+            if (nxt == bg).all():
+                break
+            bg = nxt
+        return bg, 5
+    return (bg, 3) if bg.mean() >= 0.06 else None
+
+
 @st.cache_data(show_spinner=False, max_entries=400)
 def _cutout_uri(path: str, mtime: float, px: int = IMG_PX_FULL) -> str:
-    """Ảnh sản phẩm nền trắng → nền trong suốt để hòa vào giao diện tối (chỉ bỏ vùng trắng nối liền với mép ảnh,
-    các chi tiết màu trắng bên trong sản phẩm được giữ nguyên). Ảnh đã trong suốt / không có nền trắng thì giữ nguyên."""
+    """Ảnh sản phẩm nền trắng / nền caro 'giả trong suốt' → nền trong suốt thật để hòa vào giao diện tối
+    (chỉ bỏ vùng nền nối liền với mép ảnh, chi tiết màu trắng bên trong sản phẩm được giữ nguyên).
+    Ảnh đã trong suốt chuẩn / không có nền đáng kể thì giữ nguyên."""
     try:
         import numpy as np
-        from PIL import Image, ImageFilter
+        from PIL import Image, ImageChops, ImageFilter
         im = Image.open(path).convert("RGBA")
+        work = im.copy()
+        work.thumbnail((900, 900), Image.NEAREST)  # NEAREST giữ đúng màu ô caro để nhận diện
+        res = _bg_mask(work)
         im.thumbnail((px, px))
-        a = np.asarray(im).astype(np.int16)
-        if (a[..., 3] < 250).mean() < 0.02:
-            rgb = a[..., :3]
-            cand = (rgb.min(axis=2) >= 230) & ((rgb.max(axis=2) - rgb.min(axis=2)) <= 26)
-            bg = (
-                np.logical_and.accumulate(cand, axis=1)
-                | np.logical_and.accumulate(cand[:, ::-1], axis=1)[:, ::-1]
-                | np.logical_and.accumulate(cand, axis=0)
-                | np.logical_and.accumulate(cand[::-1], axis=0)[::-1]
-            )
-            # Ảnh không có nền trắng đáng kể thì giữ nguyên nền, nhưng VẪN dùng bản đã thu nhỏ
-            # (trước đây trả về file gốc → nhúng nguyên ảnh nhiều MB vào trang, làm Safari iPhone crash).
-            if bg.mean() >= 0.06:
-                alpha = Image.fromarray(np.where(bg, 0, 255).astype("uint8"), "L")
-                alpha = alpha.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(0.9))
-                im.putalpha(alpha)
+        if res is not None:
+            bg, erode = res
+            alpha = Image.fromarray(np.where(bg, 0, 255).astype("uint8"), "L")
+            alpha = alpha.filter(ImageFilter.MinFilter(erode)).filter(ImageFilter.GaussianBlur(0.9))
+            alpha = alpha.resize(im.size, Image.BILINEAR)
+            im.putalpha(ImageChops.multiply(im.getchannel("A"), alpha))
         buf = io.BytesIO()
         im.save(buf, "WEBP", quality=88 if px >= IMG_PX_FULL else 80, method=4)
         return "data:image/webp;base64," + base64.b64encode(buf.getvalue()).decode()

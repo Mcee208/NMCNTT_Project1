@@ -2589,12 +2589,8 @@ def submit_product_request(f: dict, img_bytes: bytes | None, img_name: str) -> t
         if same is not None:
             return False, (f"📦 Đã nhập loại sản phẩm này rồi: **{same['name']}** (SKU `{same['sku']}`, giá {vnd(int(float(same['price'])))}). "
                            "Trùng hoàn toàn tên và cấu hình nên không thể thêm lần nữa. Nếu cần sửa thông tin, hãy dùng tab “Sửa sản phẩm”.")
-        pend = prq[(prq["status"] == ST_PRQ_PENDING) & (prq["kind"] != "edit")]
-        if (pend["sku"].str.upper() == sku).any():
-            return False, f"Đã có một đề xuất với SKU `{sku}` đang chờ duyệt."
-        for _, q in pend.iterrows():
-            if spec_key(q) == spec_key(f):
-                return False, f"Đã có đề xuất giống hệt (SKU `{q['sku']}`) đang chờ Admin duyệt."
+        # Không chặn khi đã có đề xuất giống đang chờ: nhiều đề xuất cho cùng một sản phẩm đều được gửi.
+        # Lúc Admin duyệt, approve_product kiểm lại với kho nên đề xuất nào duyệt trước vào kho, các đề xuất trùng còn lại Admin từ chối.
         rid = _next_id(prq)
         img_file = _save_pending_image(rid, img_bytes, ext) if img_bytes else ""
         row = _prq_df(id=rid, submitted_by=who, created_at=datetime.now().strftime("%Y-%m-%d %H:%M"), status=ST_PRQ_PENDING, kind="new", sku=sku,
@@ -2622,19 +2618,11 @@ def submit_edit_request(lid: int, new: dict, img_bytes: bytes | None, reason: st
         if not tm.any():
             return False, "Sản phẩm không còn trong kho."
         cur = lap[tm].iloc[0]
-        if ((prq["status"] == ST_PRQ_PENDING) & (prq["kind"] == "edit") & (prq["target_id"].astype(str) == str(lid))).any():
-            return False, "Sản phẩm này đã có một yêu cầu chỉnh sửa đang chờ Admin duyệt."
         merged, changes = {k: str(cur[k]) for k in LAP_COLS}, {}
         new_sku = str(new.get("sku") or cur["sku"]).strip().upper()
         if new_sku != str(cur["sku"]).strip().upper():
             if (lap["sku"].str.upper() == new_sku).any():
                 return False, f"Mã SKU `{new_sku}` đã có trong kho. Hãy đổi mã dòng (VD: thêm số thứ tự `-02`)."
-            others = prq[(prq["status"] == ST_PRQ_PENDING) & (prq["kind"] != "edit")]
-            if (others["sku"].str.upper() == new_sku).any():
-                return False, f"Đã có một đề xuất sản phẩm mới dùng SKU `{new_sku}` đang chờ duyệt."
-            for _, q in prq[(prq["status"] == ST_PRQ_PENDING) & (prq["kind"] == "edit")].iterrows():
-                if str(_changes_of(q).get("sku", {}).get("new", "")).upper() == new_sku:
-                    return False, f"Đã có một yêu cầu chỉnh sửa khác đang chờ duyệt dùng SKU `{new_sku}`."
         new["sku"] = new_sku
         for fld in EDIT_FIELDS:
             old = str(cur[fld]).strip()
@@ -5551,7 +5539,7 @@ def staff_edit_tab() -> None:
     lid = int(cur["id"])
     pend = read_csv(F_PRQ, PRQ_COLS)
     if ((pend["status"] == ST_PRQ_PENDING) & (pend["kind"] == "edit") & (pend["target_id"].astype(str) == str(lid))).any():
-        st.warning("Sản phẩm này đã có một yêu cầu chỉnh sửa đang chờ Admin duyệt. Hãy đợi xử lý xong rồi gửi yêu cầu mới.")
+        st.info("Sản phẩm này đang có yêu cầu chỉnh sửa chờ Admin duyệt. Bạn vẫn có thể gửi thêm yêu cầu khác.")
     brands = _opts(["Apple", "Acer", "ASUS", "Dell", "Gigabyte", "HP", "Lenovo", "LG", "MSI"], str(cur["brand"]))
     rams = _opts(["8GB", "16GB", "24GB", "32GB", "36GB", "64GB", "128GB"], str(cur["ram"]))
     ssds = _opts(["256GB", "512GB", "1TB", "2TB", "4TB"], str(cur["ssd"]))

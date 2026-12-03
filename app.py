@@ -3506,20 +3506,20 @@ a.lp-brandlink:hover{transform:translateY(-2px) scale(1.01);filter:brightness(1.
 .lp-cta:hover{transform:translateY(-3px);filter:brightness(1.12);box-shadow:inset 0 1px 0 rgba(255,255,255,.22),0 16px 40px rgba(99,102,241,.7),0 0 46px rgba(76,201,240,.45);}
 .lp-anchor{scroll-margin-top:96px;height:1px;}
 
-.lp-feats{position:relative;z-index:2;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px 24px;margin:42px 0 0;padding:0 0 42px;}
-.lp-feat{position:relative;display:flex;align-items:center;gap:24px;min-width:0;padding:22px 28px;border-radius:24px;
+.lp-feats{position:relative;z-index:2;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 16px;margin:28px 0 0;padding:0 0 28px;}
+.lp-feat{position:relative;display:flex;align-items:center;gap:14px;min-width:0;padding:12px 18px;border-radius:16px;
   background:linear-gradient(135deg,rgba(18,42,118,.55),rgba(44,24,112,.5));backdrop-filter:blur(10px);
-  box-shadow:0 0 30px rgba(76,201,240,.14),inset 0 0 28px rgba(109,124,255,.16);
+  box-shadow:0 0 20px rgba(76,201,240,.12),inset 0 0 20px rgba(109,124,255,.14);
   transition:transform .25s ease,box-shadow .25s ease;animation:lp-rise .8s both;}
-.lp-feat::before{content:"";position:absolute;inset:0;border-radius:inherit;padding:1.6px;pointer-events:none;
+.lp-feat::before{content:"";position:absolute;inset:0;border-radius:inherit;padding:1.3px;pointer-events:none;
   background:linear-gradient(120deg,#4cc9f0,rgba(109,124,255,.55) 45%,#a78bfa 72%,#e879f9);
   -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask:linear-gradient(#000 0 0) content-box exclude,linear-gradient(#000 0 0);}
 .lp-feat:nth-child(1){animation-delay:.45s}.lp-feat:nth-child(2){animation-delay:.52s}.lp-feat:nth-child(3){animation-delay:.59s}
 .lp-feat:nth-child(4){animation-delay:.66s}.lp-feat:nth-child(5){animation-delay:.73s}.lp-feat:nth-child(6){animation-delay:.8s}
 .lp-feat:hover{transform:translateY(-4px);box-shadow:0 0 42px rgba(76,201,240,.34),inset 0 0 34px rgba(139,92,246,.28);}
-.lp-feat img{width:62px;height:62px;flex:none;filter:drop-shadow(0 0 10px rgba(76,201,240,.55));}
-.lp-feat b{display:block;font-size:1.18rem;font-weight:700;color:#fff;line-height:1.25;}
-.lp-feat small{display:block;margin-top:3px;font-size:.98rem;color:#a9bcec;line-height:1.35;}
+.lp-feat img{width:42px;height:42px;flex:none;filter:drop-shadow(0 0 8px rgba(76,201,240,.5));}
+.lp-feat b{display:block;font-size:.98rem;font-weight:700;color:#fff;line-height:1.25;}
+.lp-feat small{display:block;margin-top:1px;font-size:.82rem;color:#a9bcec;line-height:1.3;}
 
 @keyframes lp-page-enter{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
 @keyframes lp-flow{0%{background-position:0% 50%}100%{background-position:200% 50%}}
@@ -3549,14 +3549,14 @@ a.lp-brandlink:hover{transform:translateY(-2px) scale(1.01);filter:brightness(1.
   .lp-hero{padding:34px 4vw 0;border-radius:0 0 28px 28px;}
   .lp-hero-inner{grid-template-columns:1fr;}
   .lp-hero-art{display:none;}
-  .lp-feats{margin-top:28px;padding-bottom:28px;gap:14px;}
-  .lp-feat{padding:18px 20px;gap:18px;}
+  .lp-feats{margin-top:22px;padding-bottom:22px;gap:10px;}
+  .lp-feat{padding:11px 14px;gap:12px;}
 }
 @media (max-width:640px){
   .lp-feats{grid-template-columns:1fr;}
-  .lp-feat img{width:52px;height:52px;}
-  .lp-feat b{font-size:1.05rem;}
-  .lp-feat small{font-size:.9rem;}
+  .lp-feat img{width:38px;height:38px;}
+  .lp-feat b{font-size:.95rem;}
+  .lp-feat small{font-size:.8rem;}
 }
 [data-testid='stPopoverBody'],[data-baseweb='popover'] [data-testid='stPopoverBody']{background:#111c3d!important;border:1px solid rgba(160,190,255,.35)!important;border-radius:16px!important;min-width:300px;box-shadow:0 20px 50px rgba(0,0,0,.65)!important;}
 [data-testid='stPopoverBody'] p,[data-testid='stPopoverBody'] label,[data-testid='stPopoverBody'] span{color:#f1f5f9!important;}
@@ -6569,10 +6569,16 @@ def _game_start_cb(uname: str) -> None:
     ss.pop("game_err", None)
 
 
-def _game_cancel_cb(uname: str, sid: str) -> None:
-    r = _game_rpc("game_finish", p_username=uname, p_session=sid, p_used=0, p_points=0)
-    flash("Đã hủy ván và hoàn lại toàn bộ lượt bắn." if r.get("ok") else r.get("error", "Không hủy được ván."), "↩️" if r.get("ok") else "⚠️")
+def _game_cancel_ask_cb(on: bool) -> None:
+    ss.game_cancel_ask = bool(on)
+
+
+def _game_cancel_cb(uname: str, sid: str, n: int) -> None:
+    """Hủy ván = bỏ cuộc: coi như đã dùng hết n lượt của ván (p_used=n) nên hàm SQL không hoàn lượt nào, điểm = 0."""
+    r = _game_rpc("game_finish", p_username=uname, p_session=sid, p_used=int(n), p_points=0)
+    flash(f"Đã hủy ván. Mất {int(n)} lượt bắn của ván này." if r.get("ok") else r.get("error", "Không hủy được ván."), "🗑️" if r.get("ok") else "⚠️")
     ss.pop("game_err", None)
+    ss.pop("game_cancel_ask", None)
 
 
 def _game_replay_cb() -> None:
@@ -6592,8 +6598,8 @@ def _game_redeem_cb(uname: str, item_id: int) -> None:
 def _game_play_tab(uname: str, w: dict) -> None:
     last = ss.pop("game_last", None)
     if last:
-        back = f", hoàn lại {last['refunded']} lượt chưa bắn" if last.get("refunded") else ""
-        st.success(f"🎉 Ván vừa rồi: **+{last['points']} điểm** (đã bắn {last['used']} lượt{back}). Vào tab “Đổi voucher” để dùng điểm.")
+        lost = f", bỏ {last['lost']} lượt chưa bắn" if last.get("lost") else ""
+        st.success(f"🎉 Ván vừa rồi: **+{last['points']} điểm** (đã bắn {last['used']} lượt{lost}). Vào tab “Đổi voucher” để dùng điểm.")
 
     sess = game_active_session(uname)
     if not sess:
@@ -6605,7 +6611,8 @@ def _game_play_tab(uname: str, w: dict) -> None:
         ss.game_n = min(max(int(ss.get("game_n") or 10), 1), max_n)
         st.markdown(
             f"Bạn đang có **{w['shots']}** lượt bắn. Chim nhỏ **100** điểm · chim vừa **50** · chim to **30**. "
-            "Điểm được cộng vào ví game khi hết lượt hoặc khi bấm “Kết thúc & lưu điểm”."
+            "Điểm được cộng vào ví game khi hết lượt hoặc khi bấm “Kết thúc & lưu điểm”. "
+            "⚠️ Số lượt bạn chọn được trừ ngay khi bắt đầu ván và **không hoàn lại**: kết thúc sớm hay hủy ván đều mất lượt chưa bắn."
         )
         st.number_input("Số lượt bắn cho ván này", min_value=1, max_value=max_n, step=1, key="game_n")
         st.button("🎯 Bắt đầu ván", key="g_start", type="primary", on_click=_game_start_cb, args=(uname,))
@@ -6627,9 +6634,11 @@ def _game_play_tab(uname: str, w: dict) -> None:
             used, pts = int(float(val.get("used") or 0)), int(float(val.get("points") or 0))
         except (TypeError, ValueError):
             used, pts = 0, 0
-        r = _game_rpc("game_finish", p_username=uname, p_session=sid, p_used=used, p_points=pts)
+        used = min(max(used, 0), n)
+        # Không hoàn lượt: gửi p_used = n (đã dùng hết lượt của ván) để lượt chưa bắn bị mất, chỉ cộng điểm thực tế.
+        r = _game_rpc("game_finish", p_username=uname, p_session=sid, p_used=n, p_points=pts)
         if r.get("ok"):
-            ss.game_last = {"points": int(r.get("points", 0)), "refunded": int(r.get("refunded", 0)), "used": int(r.get("used", 0))}
+            ss.game_last = {"points": int(r.get("points", 0)), "used": used, "lost": n - used}
             st.rerun()
         elif r.get("already"):
             st.rerun()
@@ -6638,7 +6647,13 @@ def _game_play_tab(uname: str, w: dict) -> None:
     if ss.get("game_err"):
         st.error(ss.game_err)
         st.button("🔁 Chơi lại ván này", key="g_replay", type="primary", on_click=_game_replay_cb)
-    st.button("↩️ Hủy ván & hoàn lại lượt", key="g_cancel", on_click=_game_cancel_cb, args=(uname, sid))
+    if ss.get("game_cancel_ask"):
+        st.warning(f"Hủy ván sẽ **mất toàn bộ {n} lượt bắn** của ván này và không hoàn lại. Bạn chắc chắn chứ?")
+        c1, c2 = st.columns(2)
+        c1.button("🗑️ Xác nhận hủy (mất lượt)", key="g_cancel_yes", type="primary", on_click=_game_cancel_cb, args=(uname, sid, n), use_container_width=True)
+        c2.button("Tiếp tục chơi", key="g_cancel_no", on_click=_game_cancel_ask_cb, args=(False,), use_container_width=True)
+    else:
+        st.button("🗑️ Hủy ván (mất lượt)", key="g_cancel", on_click=_game_cancel_ask_cb, args=(True,))
 
 
 def _game_buy_tab(uname: str, bal: int) -> None:

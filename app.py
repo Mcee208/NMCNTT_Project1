@@ -321,11 +321,22 @@ def _write_rows(client, table: str, cols: list[str], pk, new_rows: list[dict]) -
 
 
 def get_user_balance(username: str) -> int:
-    df = read_csv(F_USR, USR_COLS)
-    m = df[df["username"] == username]
-    if m.empty:
-        return 0
-    return int(float(m.iloc[0]["balance"] or 0))
+    """Số dư ví: luôn đọc TRỰC TIẾP 1 dòng từ Supabase (không qua cache 30 giây) để web chính và cửa sổ game luôn khớp nhau."""
+    try:
+        rows = get_supabase().table("users").select("balance").eq("username", username).limit(1).execute().data or []
+        return int(float(rows[0].get("balance") or 0)) if rows else 0
+    except Exception:
+        df = read_csv(F_USR, USR_COLS)
+        m = df[df["username"] == username]
+        if m.empty:
+            return 0
+        return int(float(m.iloc[0]["balance"] or 0))
+
+
+@st.fragment(run_every="5s")
+def nav_balance(username: str, fullname: str) -> None:
+    """Dòng số dư trong menu tài khoản: tự đọc lại DB mỗi 5 giây, nên mua lượt / nạp tiền ở cửa sổ khác là cập nhật theo."""
+    st.markdown(f"**{esc(fullname)}**  \n@{esc(username)} · Số dư: **{vnd(get_user_balance(username))}**")
 
 
 def update_user_balance(username: str, delta: int) -> int:
@@ -4093,14 +4104,13 @@ with (contextlib.nullcontext() if IS_MOBILE else st.container(key="topbar")):
     if ss.user:
         _parts = ss.user["fullname"].split() or [ss.user["username"]]
         short = " ".join(_parts[-2:] if is_admin_logged else _parts[-1:])[: (7 if IS_MOBILE else 14)]
-        cur_bal = get_user_balance(ss.user["username"])
         with c_auth.popover(f"{'👑' if is_admin_logged else '👤'} {short}", use_container_width=True):
             if is_staff_logged:
                 st.markdown(f"**{esc(ss.user['fullname'])}**  \n@{esc(ss.user['username'])} · Nhân viên")
                 st.button("👤 Thông tin cá nhân", key="nav_account", type="primary", on_click=go, args=("staff_profile",), use_container_width=True)
                 st.button("🧾 Cổng nhân viên", key="nav_staff_home", on_click=go, args=("staff",), use_container_width=True)
             else:
-                st.markdown(f"**{esc(ss.user['fullname'])}**  \n@{esc(ss.user['username'])} · Số dư: **{vnd(cur_bal)}**")
+                nav_balance(ss.user["username"], ss.user["fullname"])
                 st.button("👤 Trang tài khoản cá nhân", key="nav_account", type="primary", on_click=go, args=("auth",), use_container_width=True)
                 if not is_admin_logged:
                     st.button("💳 Nạp tiền vào tài khoản", key="nav_topup", on_click=go, args=("auth",), use_container_width=True)
@@ -4659,7 +4669,7 @@ def account_panel() -> None:
         return
     me = cur.iloc[0]
     uname = me["username"]
-    bal = int(float(me["balance"] or 0))
+    bal = get_user_balance(uname)
     initial = esc((me["fullname"].strip() or uname)[0].upper())
     role_lbl = {"admin": "👑 Quản trị viên", "staff": "🧾 Nhân viên"}.get(me["role"], "🛍️ Khách hàng thành viên")
 

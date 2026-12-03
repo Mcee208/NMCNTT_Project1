@@ -363,6 +363,130 @@ def load_vouchers() -> dict[str, dict]:
     return out
 
 
+# =====================================================
+# GAME BẮN CHIM – tầng dữ liệu (bảng & hàm do supabase_game.sql tạo)
+# =====================================================
+GAME_DIR = BASE / "bird_game"  # thư mục chứa index.html của component game
+GAME_MAX_ROUND = 100  # tối đa lượt bắn mỗi ván (khớp hàm SQL game_start)
+GAME_PTS_PER_SHOT = 100  # điểm tối đa của 1 phát bắn (khớp hàm SQL game_finish)
+GAME_SETUP_MSG = "Chưa cài bảng game trên Supabase. Hãy chạy file supabase_game.sql trong SQL Editor."
+
+
+def _game_rpc(fn: str, **params) -> dict:
+    """Gọi hàm Postgres của game (chạy nguyên tử trong DB). Luôn trả dict có khóa `ok`.
+    game_buy_shots đổi users.balance ngoài adapter CSV nên mỗi lần gọi đều xóa cache bảng để số dư không bị cũ."""
+    try:
+        data = get_supabase().rpc(fn, params).execute().data
+        if isinstance(data, list):
+            data = data[0] if data else {}
+        if isinstance(data, bool):
+            res = {"ok": data}
+        elif isinstance(data, dict):
+            res = data
+        else:
+            res = {"ok": False, "error": "Phản hồi không hợp lệ từ máy chủ."}
+    except Exception as exc:
+        txt = str(exc)
+        low = txt.lower()
+        if "pgrst202" in low or "could not find the function" in low:
+            msg = GAME_SETUP_MSG
+        elif "permission denied" in low or "42501" in low:
+            msg = "Khóa Supabase của app chưa có quyền gọi hàm game. Hãy dùng SUPABASE_SERVICE_ROLE_KEY trong Secrets."
+        else:
+            msg = f"Lỗi hệ thống game: {txt[:140]}"
+        res = {"ok": False, "error": msg}
+    _invalidate_db_cache()
+    return res
+
+
+def game_wallet(username: str) -> dict:
+    """Ví game: số lượt, điểm, kỷ lục ván. Có khóa `error` nếu chưa cài bảng / lỗi kết nối."""
+    try:
+        rows = get_supabase().table("game_wallets").select("*").eq("username", username).limit(1).execute().data or []
+    except Exception as exc:
+        txt = str(exc)
+        return {"error": GAME_SETUP_MSG if ("PGRST205" in txt or "game_wallets" in txt) else f"Không đọc được ví game: {txt[:120]}"}
+    w = rows[0] if rows else {}
+    return {k: int(w.get(k) or 0) for k in ("shots", "points", "best_score", "total_spent", "total_points_earned")}
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def game_packages() -> list[dict]:
+    try:
+        return get_supabase().table("game_packages").select("*").eq("active", True).order("sort_order").order("price").execute().data or []
+    except Exception:
+        return []
+
+
+def game_active_session(username: str):
+    try:
+        rows = get_supabase().table("game_sessions").select("*").eq("username", username).eq("status", "active").limit(1).execute().data or []
+    except Exception:
+        return None
+    return rows[0] if rows else None
+
+
+def game_shop_open() -> list[dict]:
+    try:
+        return get_supabase().table("game_shop").select("*").eq("active", True).is_("redeemed_by", "null").order("cost").order("id").execute().data or []
+    except Exception:
+        return []
+
+
+def game_my_vouchers(username: str) -> list[dict]:
+    try:
+        return get_supabase().table("game_shop").select("*").eq("redeemed_by", username).order("redeemed_at", desc=True).execute().data or []
+    except Exception:
+        return []
+
+
+def game_voucher_desc(r: dict) -> str:
+    parts = [f"Giảm {pct_text(float(r.get('discount') or 0))}%"]
+    if str(r.get("scope") or "all").lower() == "gaming":
+        parts.append("chỉ Laptop Gaming")
+    if int(r.get("max_discount") or 0):
+        parts.append(f"tối đa {vnd(int(r['max_discount']))}")
+    if int(r.get("min_order") or 0):
+        parts.append(f"đơn từ {vnd(int(r['min_order']))}")
+    return " · ".join(parts)
+
+
+def game_vouchers_for(username: str) -> dict[str, dict]:
+    """Voucher game mà người này đã đổi và CHƯA dùng, theo đúng định dạng của load_vouchers()."""
+    out: dict[str, dict] = {}
+    try:
+        rows = get_supabase().table("game_shop").select("*").eq("redeemed_by", username).is_("used_at", "null").execute().data or []
+    except Exception:
+        return out
+    for r in rows:
+        code = str(r.get("voucher_code") or "").strip().upper()
+        if code:
+            out[code] = {
+                "code": code,
+                "discount": float(r.get("discount") or 0),
+                "scope": str(r.get("scope") or "all").strip().lower(),
+                "min_order": int(r.get("min_order") or 0),
+                "description": str(r.get("title") or ""),
+                "max_discount": int(r.get("max_discount") or 0),
+                "game": True,
+            }
+    return out
+
+
+def merged_vouchers() -> dict[str, dict]:
+    """Mã giảm giá của cửa hàng + voucher game của chính người đang đăng nhập (mã game chỉ dùng được 1 lần)."""
+    d = load_vouchers()
+    u = ss.get("user")
+    if u and u.get("role") == "user":
+        d.update(game_vouchers_for(u["username"]))
+    return d
+
+
+def game_consume_voucher(username: str, code: str) -> bool:
+    """Đánh dấu voucher game đã dùng. False nếu không phải của người này hoặc đã dùng rồi."""
+    return bool(_game_rpc("game_consume_voucher", p_username=username, p_code=code).get("ok"))
+
+
 def rating_stats(rev: pd.DataFrame) -> dict[int, tuple[float, int]]:
     out: dict[int, tuple[float, int]] = {}
     if rev.empty:
@@ -669,7 +793,7 @@ def remove_item(lid: int) -> None:
 
 
 def apply_voucher() -> None:
-    vouchers = load_vouchers()
+    vouchers = merged_vouchers()
     code = str(ss.get("voucher_in", "")).strip().upper()
     if code in vouchers:
         ss.voucher = code
@@ -1170,7 +1294,7 @@ def oauth_popup_js() -> str:
     )
 
 
-VALID_PAGES = ("home", "detail", "cart", "auth", "admin", "staff", "advisor", "support", "staff_profile")
+VALID_PAGES = ("home", "detail", "cart", "auth", "admin", "staff", "advisor", "support", "staff_profile", "game")
 
 
 def _role_allows(p: str) -> bool:
@@ -1181,6 +1305,8 @@ def _role_allows(p: str) -> bool:
         return role in ("staff", "admin")
     if p == "staff_profile":
         return role == "staff"
+    if p == "game":
+        return role in ("", "user")
     return True
 
 
@@ -3652,7 +3778,7 @@ reviews = read_csv(F_REV, REV_COLS)
 orders = read_csv(F_ORD, ORD_COLS)
 users = read_csv(F_USR, USR_COLS)
 topups = read_csv(F_TOP, TOP_COLS)
-vouchers_dict = load_vouchers()
+vouchers_dict = merged_vouchers() if ss.page == "cart" else load_vouchers()
 stats = rating_stats(reviews)
 gaming_ids = set(laptops.loc[laptops.apply(is_gaming_laptop, axis=1), "id"]) if not laptops.empty else set()
 
@@ -3771,12 +3897,14 @@ with (contextlib.nullcontext() if IS_MOBILE else st.container(key="topbar")):
                 st.button("👤 Trang tài khoản cá nhân", key="nav_account", type="primary", on_click=go, args=("auth",), use_container_width=True)
                 if not is_admin_logged:
                     st.button("💳 Nạp tiền vào tài khoản", key="nav_topup", on_click=go, args=("auth",), use_container_width=True)
+                    st.button("🎯 Chơi bắn chim", key="nav_game", on_click=go, args=("game",), use_container_width=True)
             st.button("🚪 Đăng xuất", key="nav_logout", on_click=logout, use_container_width=True)
     else:
         with c_auth.popover("👤 Tôi" if IS_MOBILE else "👤 Tài khoản", use_container_width=True):
             st.markdown("**Chào mừng đến LAPTOP HCMUS**  \nĐăng nhập hoặc tạo tài khoản mới để mua hàng và nạp tiền.")
             st.button("🔑 Đăng nhập", key="nav_login_opt", type="primary", on_click=go, args=("auth", None, "login"), use_container_width=True)
             st.button("📝 Đăng ký tài khoản mới", key="nav_reg_opt", on_click=go, args=("auth", None, "register"), use_container_width=True)
+            st.button("🎯 Chơi bắn chim", key="nav_game_guest", on_click=go, args=("game",), use_container_width=True)
 
     if c_admin is not None and portal_page and not is_staff_logged:
         on_portal = ss.page in ("admin", "staff")
@@ -3916,6 +4044,8 @@ QUICK_CATS = [("Tất cả", "✨ Tất cả"), ("Laptop Gaming", "🎮 Gaming")
 
 def page_home() -> None:
     hero()
+    if not (is_admin_logged or is_staff_logged):
+        st.button("🎯 Chơi bắn chim · tích điểm đổi voucher giảm giá", key="home_game", on_click=go, args=("game",), use_container_width=True)
     df = filter_laptops()
     with st.container(key="quickcats"):
         qc = st.columns([1, 1, 1, 1.25, 3.5])
@@ -4074,6 +4204,8 @@ def compute_discount(lines: list[tuple[pd.Series, int]], voucher_code: str | Non
     if not voucher_code or voucher_code not in vouchers_dict:
         return 0, ""
     v = vouchers_dict[voucher_code]
+    cap = int(v.get("max_discount") or 0)  # voucher game có thể giới hạn mức giảm tối đa (0 = không giới hạn)
+    cap_txt = f" (tối đa {vnd(cap)})" if cap else ""
     subtotal = sum(int(r["price"]) * q for r, q in lines)
     gaming_sub = sum(int(r["price"]) * q for r, q in lines if is_gaming_laptop(r))
     if v["scope"] == "gaming":
@@ -4081,10 +4213,12 @@ def compute_discount(lines: list[tuple[pd.Series, int]], voucher_code: str | Non
             return 0, f"Mã {voucher_code} chỉ áp dụng cho Laptop Gaming (giỏ chưa có máy Gaming)."
         if gaming_sub < v["min_order"]:
             return 0, f"Mã {voucher_code} yêu cầu tổng máy Gaming từ {vnd(v['min_order'])}."
-        return int(round(gaming_sub * v["discount"])), f"Giảm {pct_text(v['discount'])}% nhóm Laptop Gaming"
+        amt = int(round(gaming_sub * v["discount"]))
+        return (min(amt, cap) if cap else amt), f"Giảm {pct_text(v['discount'])}% nhóm Laptop Gaming{cap_txt}"
     if subtotal < v["min_order"]:
         return 0, f"Mã {voucher_code} yêu cầu đơn từ {vnd(v['min_order'])}."
-    return int(round(subtotal * v["discount"])), f"Giảm {pct_text(v['discount'])}% toàn đơn"
+    amt = int(round(subtotal * v["discount"]))
+    return (min(amt, cap) if cap else amt), f"Giảm {pct_text(v['discount'])}% toàn đơn{cap_txt}"
 
 
 def page_cart() -> None:
@@ -4214,6 +4348,11 @@ def page_cart() -> None:
                 elif need_deposit and user_bal < need_deposit:
                     st.error(f"Đặt hàng COD cần đặt cọc {vnd(need_deposit)} nhưng ví của bạn chỉ có {vnd(user_bal)}. Vui lòng nạp thêm tiền rồi đặt lại.")
                 else:
+                    if ss.user and discount > 0 and vouchers_dict.get(ss.voucher or "", {}).get("game"):
+                        if not game_consume_voucher(ss.user["username"], ss.voucher):
+                            ss.voucher = None
+                            st.error("Voucher này đã được sử dụng hoặc không còn hợp lệ. Vui lòng kiểm tra lại giỏ hàng.")
+                            st.stop()
                     if ss.user:
                         if use_wallet:
                             update_user_balance(ss.user["username"], -total)
@@ -4684,7 +4823,7 @@ def persistent_tabs(labels: list[str], key: str) -> list:
 
 ADMIN_NAV = [
     ("Hàng hóa", [(0, "💻", "Sản phẩm & SKU"), (7, "📥", "Duyệt sản phẩm"), (8, "🤖", "So sánh giá (AI)")]),
-    ("Bán hàng", [(3, "📦", "Lịch sử đơn hàng"), (1, "🎟️", "Mã giảm giá"), (4, "💰", "Lịch sử nạp tiền")]),
+    ("Bán hàng", [(3, "📦", "Lịch sử đơn hàng"), (1, "🎟️", "Mã giảm giá"), (4, "💰", "Lịch sử nạp tiền"), (10, "🎯", "Game bắn chim")]),
     ("Con người", [(2, "👥", "Người dùng"), (5, "🧑‍💼", "Quản lý Staff")]),
     ("Hệ thống", [(6, "⚙️", "Cài đặt thanh toán"), (9, "🔐", "Tài khoản & Giao diện")]),
 ]
@@ -4699,6 +4838,7 @@ ADMIN_SECTIONS = {
     7: ("📥", "Duyệt sản phẩm", "Xem xét yêu cầu thêm / chỉnh sửa sản phẩm do staff gửi lên.", "amber"),
     8: ("🤖", "So sánh giá (AI)", "Dữ liệu giá đối thủ để AI tư vấn trả lời chính xác.", "cyan"),
     9: ("🔐", "Tài khoản & Giao diện", "Thông tin Admin, tên cửa hàng, logo và giao diện website.", "pink"),
+    10: ("🎯", "Game bắn chim", "Gói bán lượt chơi, voucher đổi bằng điểm, mã tặng lượt và nhật ký giao dịch game.", "violet"),
 }
 
 
@@ -5682,7 +5822,7 @@ def page_admin() -> None:
     st.title("🛡️ Bảng điều khiển Quản trị viên (Admin Portal)")
     _n_prq = int((read_csv(F_PRQ, PRQ_COLS)["status"] == ST_PRQ_PENDING).sum())
     _n_top = int((read_csv(F_TOP, TOP_COLS)["status"] == ST_PENDING).sum())
-    tab_prod, tab_vch, tab_usr, tab_ord, tab_top, tab_staff, tab_set, tab_prq, tab_cmp, tab_prof = admin_shell({7: _n_prq, 4: _n_top})
+    tab_prod, tab_vch, tab_usr, tab_ord, tab_top, tab_staff, tab_set, tab_prq, tab_cmp, tab_prof, tab_game = admin_shell({7: _n_prq, 4: _n_top})
 
     for _ in lazy_pane(tab_prod, "admin_tab", 0):
         _prices = pd.to_numeric(laptops["price"], errors="coerce").fillna(0) if not laptops.empty else pd.Series(dtype=float)
@@ -5976,6 +6116,378 @@ def page_admin() -> None:
     for _ in lazy_pane(tab_prof, "admin_tab", 9):
         admin_profile_tab()
 
+    for _ in lazy_pane(tab_game, "admin_tab", 10):
+        admin_game_tab()
+
+
+# =====================================================
+# 11. TRANG GAME BẮN CHIM + QUẢN TRỊ GAME
+#     Dữ liệu: bảng game_* trên Supabase (supabase_game.sql). Game chạy trong component bird_game/index.html.
+# =====================================================
+@st.cache_resource(show_spinner=False)
+def _bird_component():
+    import streamlit.components.v1 as components
+
+    return components.declare_component("bird_game", path=str(GAME_DIR))
+
+
+def _game_goto_tab(i: int) -> None:
+    ss.game_tab = int(i)
+
+
+def _game_buy_cb(uname: str, pkg_id: int) -> None:
+    r = _game_rpc("game_buy_shots", p_username=uname, p_package_id=int(pkg_id))
+    if r.get("ok"):
+        flash(f"Đã mua {r.get('title', 'gói lượt')}: +{int(r.get('shots', 0))} lượt bắn", "🎯")
+    else:
+        flash(r.get("error", "Không mua được gói này."), "⚠️")
+
+
+def _game_code_cb(uname: str) -> None:
+    code = str(ss.get("game_code", "")).strip().upper()
+    if not code:
+        flash("Hãy nhập mã nhận lượt.", "⚠️")
+        return
+    r = _game_rpc("game_redeem_code", p_username=uname, p_code=code)
+    if r.get("ok"):
+        ss.game_code = ""
+        flash(f"Nhập mã thành công: +{int(r.get('shots', 0))} lượt bắn", "🎁")
+    else:
+        flash(r.get("error", "Mã không hợp lệ."), "⚠️")
+
+
+def _game_start_cb(uname: str) -> None:
+    r = _game_rpc("game_start", p_username=uname, p_shots=int(ss.get("game_n") or 1))
+    if not r.get("ok"):
+        flash(r.get("error", "Không bắt đầu được ván chơi."), "⚠️")
+    ss.pop("game_err", None)
+
+
+def _game_cancel_cb(uname: str, sid: str) -> None:
+    r = _game_rpc("game_finish", p_username=uname, p_session=sid, p_used=0, p_points=0)
+    flash("Đã hủy ván và hoàn lại toàn bộ lượt bắn." if r.get("ok") else r.get("error", "Không hủy được ván."), "↩️" if r.get("ok") else "⚠️")
+    ss.pop("game_err", None)
+
+
+def _game_replay_cb() -> None:
+    ss.game_nonce = int(ss.get("game_nonce", 0)) + 1  # đổi key để component được dựng lại, bỏ giá trị cũ
+    ss.pop("game_err", None)
+
+
+def _game_redeem_cb(uname: str, item_id: int) -> None:
+    r = _game_rpc("game_redeem_voucher", p_username=uname, p_item_id=int(item_id))
+    if r.get("ok"):
+        ss.game_new_voucher = r.get("code")
+        flash("Đổi voucher thành công!", "🎁")
+    else:
+        flash(r.get("error", "Không đổi được voucher."), "⚠️")
+
+
+def _game_play_tab(uname: str, w: dict) -> None:
+    last = ss.pop("game_last", None)
+    if last:
+        back = f", hoàn lại {last['refunded']} lượt chưa bắn" if last.get("refunded") else ""
+        st.success(f"🎉 Ván vừa rồi: **+{last['points']} điểm** (đã bắn {last['used']} lượt{back}). Vào tab “Đổi voucher” để dùng điểm.")
+
+    sess = game_active_session(uname)
+    if not sess:
+        if w["shots"] <= 0:
+            st.info("Bạn chưa có lượt bắn. Mua gói ở tab “Mua lượt” (trừ vào ví) hoặc nhập mã tặng lượt.")
+            st.button("🛒 Tới Mua lượt", key="g_to_buy", type="primary", on_click=_game_goto_tab, args=(1,))
+            return
+        max_n = min(w["shots"], GAME_MAX_ROUND)
+        ss.game_n = min(max(int(ss.get("game_n") or 10), 1), max_n)
+        st.markdown(
+            f"Bạn đang có **{w['shots']}** lượt bắn. Chim nhỏ **100** điểm · chim vừa **50** · chim to **30**. "
+            "Điểm được cộng vào ví game khi hết lượt hoặc khi bấm “Kết thúc & lưu điểm”."
+        )
+        st.number_input("Số lượt bắn cho ván này", min_value=1, max_value=max_n, step=1, key="game_n")
+        st.button("🎯 Bắt đầu ván", key="g_start", type="primary", on_click=_game_start_cb, args=(uname,))
+        return
+
+    sid, n = str(sess["id"]), int(sess["shots_total"])
+    st.caption(f"Ván đang chơi: {n} lượt bắn. Rê chuột để ngắm, nhấp (hoặc chạm) để bắn. Rời trang giữa chừng thì ván được giữ nguyên để chơi lại.")
+    nonce = int(ss.get("game_nonce", 0))
+    val = _bird_component()(
+        session={"id": sid, "shots": n, "best": int(w["best_score"]), "height": 460 if IS_MOBILE else 560},
+        key=f"bird_{sid}_{nonce}",
+        default=None,
+    )
+    done = ss.setdefault("_game_done", set())
+    hkey = f"{sid}:{nonce}"
+    if isinstance(val, dict) and val.get("sid") == sid and hkey not in done:
+        done.add(hkey)  # mỗi giá trị chỉ xử lý 1 lần, tránh vòng lặp rerun
+        try:
+            used, pts = int(float(val.get("used") or 0)), int(float(val.get("points") or 0))
+        except (TypeError, ValueError):
+            used, pts = 0, 0
+        r = _game_rpc("game_finish", p_username=uname, p_session=sid, p_used=used, p_points=pts)
+        if r.get("ok"):
+            ss.game_last = {"points": int(r.get("points", 0)), "refunded": int(r.get("refunded", 0)), "used": int(r.get("used", 0))}
+            st.rerun()
+        elif r.get("already"):
+            st.rerun()
+        else:
+            ss.game_err = r.get("error", "Không lưu được ván chơi.")
+    if ss.get("game_err"):
+        st.error(ss.game_err)
+        st.button("🔁 Chơi lại ván này", key="g_replay", type="primary", on_click=_game_replay_cb)
+    st.button("↩️ Hủy ván & hoàn lại lượt", key="g_cancel", on_click=_game_cancel_cb, args=(uname, sid))
+
+
+def _game_buy_tab(uname: str, bal: int) -> None:
+    pkgs = game_packages()
+    st.caption("Mua lượt bắn bằng số dư ví. Lượt đã mua dùng được cho mọi ván, không hết hạn.")
+    if not pkgs:
+        st.info("Hiện chưa có gói nào đang bán.")
+    for p in pkgs:
+        price, shots = int(p["price"]), int(p["shots"])
+        with st.container(border=True):
+            c1, c2 = st.columns([3, 1.4], vertical_alignment="center")
+            c1.markdown(f"**{esc(p['title'])}**  \n{shots} lượt bắn · ≈ {vnd(round(price / max(shots, 1)))}/lượt")
+            c2.button(f"Mua {vnd(price)}", key=f"gpk_{p['id']}", disabled=bal < price, on_click=_game_buy_cb, args=(uname, p["id"]), use_container_width=True)
+    if pkgs and bal < min(int(p["price"]) for p in pkgs):
+        st.warning(f"Số dư ví hiện tại là {vnd(bal)}, chưa đủ mua gói nào.")
+    st.button("💳 Nạp tiền vào ví", key="g_topup", on_click=go, args=("auth",))
+    st.divider()
+    st.markdown("**🎁 Có mã tặng lượt?**")
+    c1, c2 = st.columns([3, 1.4], vertical_alignment="bottom")
+    c1.text_input("Mã tặng lượt", key="game_code", placeholder="Nhập mã", label_visibility="collapsed")
+    c2.button("Nhập mã", key="g_code_btn", on_click=_game_code_cb, args=(uname,), use_container_width=True)
+
+
+def _game_shop_tab(uname: str, w: dict) -> None:
+    new_code = ss.pop("game_new_voucher", None)
+    if new_code:
+        st.success("Đổi voucher thành công! Mã của bạn (sao chép rồi dán vào ô “Mã giảm giá” ở Giỏ hàng):")
+        st.code(new_code, language=None)
+    st.caption(f"Điểm của bạn: {w['points']}. Mỗi mã voucher chỉ đổi được 1 lần và dùng được 1 lần khi thanh toán.")
+    groups: dict[tuple, list] = {}
+    for it in game_shop_open():
+        k = (it["title"], it.get("note") or "", int(it["cost"]), float(it["discount"]), str(it.get("scope") or "all"), int(it.get("min_order") or 0), int(it.get("max_discount") or 0))
+        groups.setdefault(k, []).append(it["id"])
+    if not groups:
+        st.info("Hiện chưa có voucher nào để đổi.")
+    for (title, note, cost, disc, scope, min_o, max_d), ids in groups.items():
+        desc = game_voucher_desc({"discount": disc, "scope": scope, "min_order": min_o, "max_discount": max_d})
+        with st.container(border=True):
+            c1, c2 = st.columns([3, 1.4], vertical_alignment="center")
+            c1.markdown(f"**{esc(title)}**  \n{esc(note + ' · ' if note else '')}{esc(desc)} · còn {len(ids)} mã")
+            c2.button(f"Đổi {cost} điểm", key=f"gsh_{ids[0]}", disabled=w["points"] < cost, on_click=_game_redeem_cb, args=(uname, ids[0]), use_container_width=True)
+
+
+def _game_mine_tab(uname: str) -> None:
+    rows = game_my_vouchers(uname)
+    st.caption("Voucher đã đổi. Mã nằm trong tài khoản của bạn nên không lo bị mất.")
+    if not rows:
+        st.info("Bạn chưa đổi voucher nào.")
+        return
+    for r in rows:
+        with st.container(border=True):
+            c1, c2 = st.columns([2, 1.4], vertical_alignment="center")
+            c1.markdown(f"**{esc(r['title'])}**  \n{esc(game_voucher_desc(r))}")
+            c2.markdown("✅ Đã dùng" if r.get("used_at") else "🟢 Chưa dùng")
+            st.code(r["voucher_code"], language=None)
+    st.button("🛒 Tới giỏ hàng để dùng voucher", key="g_to_cart", type="primary", on_click=go, args=("cart",))
+
+
+def page_game() -> None:
+    st.title("🎯 Bắn chim · Đổi voucher")
+    if not ss.user:
+        st.info("Đăng nhập để mua lượt chơi, tích điểm và đổi voucher giảm giá cho đơn laptop.")
+        st.button("🔑 Đăng nhập để chơi", key="game_login", type="primary", on_click=go, args=("auth", None, "login"))
+        return
+    if ss.user["role"] != "user":
+        st.info("Trò chơi chỉ dành cho tài khoản khách hàng.")
+        return
+    if not (GAME_DIR / "index.html").is_file():
+        st.error("Thiếu file bird_game/index.html trong repo. Hãy thêm thư mục bird_game/ cùng app.py rồi deploy lại.")
+        return
+    uname = ss.user["username"]
+    w = game_wallet(uname)
+    if w.get("error"):
+        st.error(w["error"])
+        return
+    bal = get_user_balance(uname)
+    stat_cards([
+        {"label": "Số dư ví", "value": bal, "money": True, "icon": "💳", "tone": "cyan"},
+        {"label": "Lượt bắn", "value": w["shots"], "icon": "🎯", "tone": "amber", "hero": True},
+        {"label": "Điểm", "value": w["points"], "icon": "⭐", "tone": "green", "hero": True},
+        {"label": "Kỷ lục 1 ván", "value": w["best_score"], "icon": "🏆", "tone": "violet"},
+    ])
+    tabs = persistent_tabs(["🎯 Chơi", "🛒 Mua lượt", "🎁 Đổi voucher", "🎟️ Voucher của tôi"], "game_tab")
+    for _ in lazy_pane(tabs[0], "game_tab", 0):
+        _game_play_tab(uname, w)
+    for _ in lazy_pane(tabs[1], "game_tab", 1):
+        _game_buy_tab(uname, bal)
+    for _ in lazy_pane(tabs[2], "game_tab", 2):
+        _game_shop_tab(uname, w)
+    for _ in lazy_pane(tabs[3], "game_tab", 3):
+        _game_mine_tab(uname)
+
+
+# ---------- Quản trị game (tab Admin → 🎯 Game bắn chim) ----------
+def _game_save_edits(table: str, old: pd.DataFrame, new: pd.DataFrame, key: str = "id") -> int:
+    """Ghi các dòng đã sửa trong st.data_editor lên Supabase (chỉ các cột thực sự đổi). Trả về số dòng đã cập nhật."""
+    clean = lambda r: {k: _clean_db_value(v) for k, v in r.items()}
+    before = {clean(r)[key]: clean(r) for r in old.to_dict("records")}
+    n = 0
+    for r in new.to_dict("records"):
+        rec = clean(r)
+        b = before.get(rec[key])
+        if b is None or b == rec:
+            continue
+        fields = {k: ("" if v is None and isinstance(b.get(k), str) else v) for k, v in rec.items() if k != key and b.get(k) != v}
+        if fields:
+            get_supabase().table(table).update(fields).eq(key, rec[key]).execute()
+            n += 1
+    return n
+
+
+def admin_game_tab() -> None:
+    db = get_supabase()
+    try:
+        wallets = db.table("game_wallets").select("*").execute().data or []
+        shop = db.table("game_shop").select("*").order("id").execute().data or []
+        pkgs = db.table("game_packages").select("*").order("sort_order").order("id").execute().data or []
+        codes = db.table("game_codes").select("*").order("code").execute().data or []
+        logs = db.table("game_log").select("*").order("id", desc=True).limit(300).execute().data or []
+    except Exception as exc:
+        st.error(f"{GAME_SETUP_MSG} ({str(exc)[:120]})")
+        return
+    open_n = sum(1 for r in shop if r.get("active") and not r.get("redeemed_by"))
+    done_n = sum(1 for r in shop if r.get("redeemed_by"))
+    stat_cards([
+        {"label": "Người chơi", "value": len(wallets), "icon": "🧑", "tone": "cyan"},
+        {"label": "Doanh thu bán lượt", "value": sum(int(r.get("total_spent") or 0) for r in wallets), "money": True, "icon": "💰", "tone": "green", "hero": True},
+        {"label": "Điểm đã phát", "value": sum(int(r.get("total_points_earned") or 0) for r in wallets), "icon": "⭐", "tone": "amber"},
+        {"label": "Voucher còn / đã đổi", "value": f"{open_n} / {done_n}", "icon": "🎁", "tone": "violet"},
+    ])
+    sub = persistent_tabs(["📦 Gói lượt", "🎁 Voucher shop", "🎟️ Mã tặng lượt", "📜 Nhật ký"], "admin_game_sub")
+
+    for _ in lazy_pane(sub[0], "admin_game_sub", 0):
+        st.caption("Sửa trực tiếp trong bảng rồi bấm Lưu. Muốn ngừng bán một gói thì bỏ tích “Đang bán”.")
+        df = pd.DataFrame(pkgs, columns=["id", "title", "shots", "price", "sort_order", "active"])
+        ed = st.data_editor(df, key="adm_pk_ed", hide_index=True, use_container_width=True, disabled=["id"], column_config={
+            "title": "Tên gói", "shots": st.column_config.NumberColumn("Số lượt", min_value=1, step=1),
+            "price": st.column_config.NumberColumn("Giá (₫)", min_value=1000, step=1000),
+            "sort_order": st.column_config.NumberColumn("Thứ tự", step=1), "active": "Đang bán"})
+        if st.button("💾 Lưu thay đổi gói", key="adm_pk_save"):
+            try:
+                n = _game_save_edits("game_packages", df, ed)
+                game_packages.clear()
+                flash(f"Đã cập nhật {n} gói.", "✅")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Không lưu được: {str(exc)[:160]}")
+        with st.form("adm_pk_add", clear_on_submit=True):
+            a1, a2, a3 = st.columns(3)
+            t, s, p = a1.text_input("Tên gói", placeholder="Gói 100 lượt"), a2.number_input("Số lượt", 1, 1000, 10), a3.number_input("Giá (₫)", 1000, 10_000_000, 10000, step=1000)
+            if st.form_submit_button("➕ Thêm gói", type="primary"):
+                if not t.strip():
+                    st.error("Nhập tên gói.")
+                else:
+                    db.table("game_packages").insert({"title": t.strip(), "shots": int(s), "price": int(p), "sort_order": len(pkgs) + 1}).execute()
+                    game_packages.clear()
+                    flash("Đã thêm gói.", "✅")
+                    st.rerun()
+
+    for _ in lazy_pane(sub[1], "admin_game_sub", 1):
+        st.caption("Mỗi dòng là một mã voucher duy nhất. Chỉ sửa được voucher chưa có người đổi. “Giảm” là tỉ lệ (0.05 = 5%).")
+        un = [r for r in shop if not r.get("redeemed_by")]
+        cols = ["id", "voucher_code", "title", "note", "cost", "discount", "scope", "min_order", "max_discount", "active"]
+        df = pd.DataFrame(un, columns=cols)
+        ed = st.data_editor(df, key="adm_sh_ed", hide_index=True, use_container_width=True, disabled=["id", "voucher_code"], column_config={
+            "voucher_code": "Mã", "title": "Tên", "note": "Ghi chú",
+            "cost": st.column_config.NumberColumn("Giá (điểm)", min_value=1, step=100),
+            "discount": st.column_config.NumberColumn("Giảm (0.05=5%)", min_value=0.001, max_value=1.0, format="%.3f"),
+            "scope": st.column_config.SelectboxColumn("Phạm vi", options=["all", "gaming"]),
+            "min_order": st.column_config.NumberColumn("Đơn tối thiểu", min_value=0, step=100000),
+            "max_discount": st.column_config.NumberColumn("Giảm tối đa (0=không giới hạn)", min_value=0, step=10000), "active": "Đang bán"})
+        if st.button("💾 Lưu thay đổi voucher", key="adm_sh_save"):
+            try:
+                n = _game_save_edits("game_shop", df, ed)
+                flash(f"Đã cập nhật {n} voucher.", "✅")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Không lưu được: {str(exc)[:160]}")
+        with st.form("adm_sh_add", clear_on_submit=True):
+            st.markdown("**➕ Tạo hàng loạt voucher** (mã dạng `TIỀN_TỐ-0001`, `TIỀN_TỐ-0002`…)")
+            b1, b2, b3 = st.columns(3)
+            pre = b1.text_input("Tiền tố mã", placeholder="GAME5")
+            qty = b2.number_input("Số lượng", 1, 200, 5)
+            cost = b3.number_input("Giá (điểm)", 1, 10_000_000, 3000, step=100)
+            b4, b5, b6, b7 = st.columns(4)
+            ttl = b4.text_input("Tên voucher", placeholder="Giảm 5% (tối đa 100.000đ)")
+            pct = b5.number_input("Giảm (%)", 0.1, 100.0, 5.0, step=0.5)
+            scope = b6.selectbox("Phạm vi", ["all", "gaming"], format_func=lambda x: "Mọi đơn" if x == "all" else "Chỉ Laptop Gaming")
+            mind = b7.number_input("Đơn tối thiểu (₫)", 0, 500_000_000, 0, step=500_000)
+            c1, c2 = st.columns(2)
+            maxd = c1.number_input("Giảm tối đa (₫, 0 = không giới hạn)", 0, 500_000_000, 100_000, step=10_000)
+            note = c2.text_input("Ghi chú hiển thị", placeholder="Áp dụng mọi đơn hàng")
+            if st.form_submit_button("Tạo voucher", type="primary"):
+                p = re.sub(r"[^A-Z0-9-]", "", pre.strip().upper())
+                if not p or not ttl.strip():
+                    st.error("Nhập tiền tố mã (chữ/số) và tên voucher.")
+                else:
+                    have = {str(r["voucher_code"]) for r in shop}
+                    new, i = [], 1
+                    while len(new) < int(qty):
+                        code = f"{p}-{i:04d}"
+                        if code not in have:
+                            new.append({"voucher_code": code, "title": ttl.strip(), "note": note.strip(), "cost": int(cost), "discount": round(pct / 100, 4), "scope": scope, "min_order": int(mind), "max_discount": int(maxd)})
+                        i += 1
+                    try:
+                        db.table("game_shop").insert(new).execute()
+                        flash(f"Đã tạo {len(new)} voucher.", "✅")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Không tạo được: {str(exc)[:160]}")
+        sold = [r for r in shop if r.get("redeemed_by")]
+        with st.expander(f"Voucher đã đổi ({len(sold)})"):
+            if sold:
+                st.dataframe(pd.DataFrame(sold)[["voucher_code", "title", "cost", "redeemed_by", "redeemed_at", "used_at"]].iloc[::-1], use_container_width=True, hide_index=True)
+            else:
+                st.info("Chưa có voucher nào được đổi.")
+
+    for _ in lazy_pane(sub[2], "admin_game_sub", 2):
+        st.caption("Mã khuyến mãi tặng lượt bắn. Mỗi tài khoản dùng 1 mã tối đa 1 lần. Chỉ phát khi cần: tài khoản đăng ký miễn phí nên mã công khai có thể bị lạm dụng.")
+        df = pd.DataFrame(codes, columns=["code", "shots", "max_uses", "used_count", "active", "note"])
+        ed = st.data_editor(df, key="adm_cd_ed", hide_index=True, use_container_width=True, disabled=["code", "used_count"], column_config={
+            "code": "Mã", "shots": st.column_config.NumberColumn("Số lượt", min_value=1, step=1),
+            "max_uses": st.column_config.NumberColumn("Dùng tối đa", min_value=1, step=1), "used_count": "Đã dùng", "active": "Đang bật", "note": "Ghi chú"})
+        if st.button("💾 Lưu thay đổi mã", key="adm_cd_save"):
+            try:
+                n = _game_save_edits("game_codes", df, ed, key="code")
+                flash(f"Đã cập nhật {n} mã.", "✅")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Không lưu được: {str(exc)[:160]}")
+        with st.form("adm_cd_add", clear_on_submit=True):
+            d1, d2, d3, d4 = st.columns(4)
+            cc = d1.text_input("Mã", placeholder="CHIM10")
+            cs = d2.number_input("Số lượt", 1, 1000, 10)
+            cm = d3.number_input("Dùng tối đa", 1, 100000, 50)
+            cn = d4.text_input("Ghi chú")
+            if st.form_submit_button("➕ Tạo mã", type="primary"):
+                code = re.sub(r"[^A-Z0-9_-]", "", cc.strip().upper())
+                if not code:
+                    st.error("Nhập mã (chữ/số).")
+                else:
+                    try:
+                        db.table("game_codes").insert({"code": code, "shots": int(cs), "max_uses": int(cm), "note": cn.strip()}).execute()
+                        flash(f"Đã tạo mã {code}.", "✅")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Không tạo được (mã có thể đã tồn tại): {str(exc)[:140]}")
+
+    for _ in lazy_pane(sub[3], "admin_game_sub", 3):
+        if logs:
+            st.dataframe(pd.DataFrame(logs), use_container_width=True, hide_index=True)
+        else:
+            st.info("Chưa có giao dịch game nào.")
+
+
 
 # =====================================================
 # 12. ĐIỀU PHỐI TRANG & FOOTER
@@ -5991,6 +6503,7 @@ PAGES = {
     "support": page_support,
     "staff_profile": page_staff_profile,
     "terms": page_terms,
+    "game": page_game,
 }
 PAGES.get(ss.page, page_home)()
 

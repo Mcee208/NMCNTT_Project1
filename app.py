@@ -2572,6 +2572,70 @@ def _check_image(img_bytes: bytes | None) -> str:
     return _image_ext(img_bytes)
 
 
+AUTO_APPROVE_KEY = "auto_approve_products"
+
+
+def auto_approve_on() -> bool:
+    return str(setting(AUTO_APPROVE_KEY, "0")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _auto_approve_cb() -> None:
+    if not _admin_only():
+        return
+    on = bool(ss.get("auto_approve_toggle"))
+    save_settings({AUTO_APPROVE_KEY: "1" if on else "0"})
+    add_log(ss.user["username"], "Bật duyệt tự động sản phẩm" if on else "Tắt duyệt tự động sản phẩm")
+    flash("Đã BẬT duyệt tự động: thay đổi của staff sẽ cập nhật thẳng lên web." if on else "Đã tắt duyệt tự động: thay đổi của staff lại cần Admin duyệt.", "⚡" if on else "🔒")
+
+
+def _lap_sig(row) -> str:
+    """Chữ ký nội dung một sản phẩm trong kho: đổi khi bất kỳ trường nào bị sửa (dùng để phát hiện 2 staff sửa chồng nhau)."""
+    parts = []
+    for k in LAP_COLS:
+        if k == "id":
+            continue
+        v = str(row[k]).strip()
+        if k == "price":
+            try:
+                v = str(int(float(v or 0)))
+            except ValueError:
+                pass
+        parts.append(v)
+    return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()[:16]
+
+
+def _last_editor(lid) -> str:
+    """Staff vừa sửa sản phẩm gần nhất (từ nhật ký yêu cầu) để hiện trong cảnh báo xung đột."""
+    prq = _read_csv_raw(F_PRQ, PRQ_COLS)
+    d = prq[(prq["kind"] == "edit") & (prq["status"] == ST_PRQ_OK) & (prq["target_id"].astype(str) == str(lid))]
+    if d.empty:
+        return "một nhân viên khác"
+    r = d.sort_values("reviewed_at").iloc[-1]
+    return f"{r['submitted_by']} (lúc {r['reviewed_at']})"
+
+
+def _conflict_msg(lid) -> str:
+    return (f"⚠️ **Xung đột dữ liệu:** sản phẩm này vừa được {_last_editor(lid)} cập nhật, trong khi bạn đang sửa bản cũ. "
+            "Để không ghi đè lên nhau, hãy **chọn sản phẩm khác** để chỉnh, hoặc bấm “Tải lại thông tin mới nhất” rồi sửa lại từ bản mới.")
+
+
+def _se_reload_cb(lid: int) -> None:
+    for k in [k for k in ss.keys() if str(k).startswith(f"se_{lid}_")] + [f"se_sig_{lid}"]:
+        ss.pop(k, None)
+
+
+def _drop_prq(rid: int) -> None:
+    """Gỡ một đề xuất vừa tạo nhưng không áp dụng được (chế độ duyệt tự động), kể cả ảnh chờ."""
+    with topup_lock():
+        prq = _read_csv_raw(F_PRQ, PRQ_COLS)
+        m = prq["id"].astype(str) == str(rid)
+        if m.any():
+            img = str(prq[m].iloc[0]["image"] or "")
+            write_csv(prq[~m], F_PRQ)
+            if img:
+                (PENDING_IMG_DIR / Path(img).name).unlink(missing_ok=True)
+
+
 def submit_product_request(f: dict, img_bytes: bytes | None, img_name: str) -> tuple[bool, str]:
     who = ss.user["username"]
     sku = make_sku(f["brand"], f["series"], f["color"])
@@ -2597,6 +2661,12 @@ def submit_product_request(f: dict, img_bytes: bytes | None, img_name: str) -> t
                       name=f["name"], brand=f["brand"], price=price, cpu=f["cpu"], ram=f["ram"], gpu=f["gpu"] or "Onboard", ssd=f["ssd"],
                       screen=f["screen"], os=f["os"], description=f["description"], image=img_file)
         write_csv(pd.concat([prq, row], ignore_index=True), F_PRQ)
+        if auto_approve_on():  # trong cùng khóa với bước kiểm tra trùng nên 2 staff gửi cùng lúc cũng không lọt trùng
+            ok, msg = _apply_prq(rid, "Tự động", 0, actor=who)
+            if not ok:
+                _drop_prq(rid)
+                return False, f"⚠️ Không thể tự cập nhật lên web: {msg}. Hãy đổi sang sản phẩm / SKU khác."
+            return True, f"Đã thêm {sku} thẳng lên web (duyệt tự động)."
     add_log(who, "Đề xuất sản phẩm", "", "", price, f"{sku} – {f['name']}")
     return True, f"Đã gửi đề xuất {sku}. Sản phẩm sẽ vào kho sau khi Admin duyệt."
 
@@ -2604,7 +2674,7 @@ def submit_product_request(f: dict, img_bytes: bytes | None, img_name: str) -> t
 EDIT_FIELDS = ("sku", "name", "brand", "price", "cpu", "ram", "gpu", "ssd", "screen", "os", "description")
 
 
-def submit_edit_request(lid: int, new: dict, img_bytes: bytes | None, reason: str) -> tuple[bool, str]:
+def submit_edit_request(lid: int, new: dict, img_bytes: bytes | None, reason: str, base_sig: str = "") -> tuple[bool, str]:
     """Staff xin cập nhật thông tin một sản phẩm đã có trong kho; chỉ có hiệu lực sau khi Admin duyệt."""
     who = ss.user["username"]
     try:
@@ -2618,6 +2688,8 @@ def submit_edit_request(lid: int, new: dict, img_bytes: bytes | None, reason: st
         if not tm.any():
             return False, "Sản phẩm không còn trong kho."
         cur = lap[tm].iloc[0]
+        if auto_approve_on() and base_sig and _lap_sig(cur) != base_sig:
+            return False, _conflict_msg(lid)  # người khác đã sửa sản phẩm này sau khi staff mở form
         merged, changes = {k: str(cur[k]) for k in LAP_COLS}, {}
         new_sku = str(new.get("sku") or cur["sku"]).strip().upper()
         if new_sku != str(cur["sku"]).strip().upper():
@@ -2647,24 +2719,25 @@ def submit_edit_request(lid: int, new: dict, img_bytes: bytes | None, reason: st
                       ssd=merged["ssd"], screen=merged["screen"], os=merged["os"], description=merged["description"], image=img_file,
                       changes=json.dumps(changes, ensure_ascii=False), reason=reason)
         write_csv(pd.concat([prq, row], ignore_index=True), F_PRQ)
+        if auto_approve_on():
+            ok, msg = _apply_prq(rid, "Tự động", 0, actor=who)
+            if not ok:
+                _drop_prq(rid)
+                return False, f"⚠️ Không thể tự cập nhật lên web: {msg}. Hãy chọn sản phẩm khác để chỉnh."
+            return True, f"Đã cập nhật {cur['sku']} thẳng lên web (duyệt tự động)."
     add_log(who, "Đề xuất chỉnh sửa", "", "", "", f"{cur['sku']}: " + ", ".join(EDIT_LABELS[k] for k in changes))
     return True, f"Đã gửi yêu cầu chỉnh sửa {cur['sku']}. Thông tin chỉ được cập nhật sau khi Admin duyệt."
 
 
-def approve_product(rid: int) -> None:
-    if not _admin_only():
-        return
-    try:
-        new_price = int(ss.get(f"prq_price_{rid}") or 0)
-    except (TypeError, ValueError):
-        new_price = 0
+def _apply_prq(rid: int, reviewer: str, new_price: int = 0, actor: str = "") -> tuple[bool, str]:
+    """Lõi duyệt một đề xuất (thêm mới / chỉnh sửa) và ghi vào kho. Dùng cho Admin bấm Duyệt và cho chế độ duyệt tự động.
+    Luôn kiểm tra lại với kho hiện tại nên không bao giờ ghi trùng SKU / trùng cấu hình. Trả (thành công, thông điệp)."""
     done_msg = None
     with topup_lock():
         prq = _read_csv_raw(F_PRQ, PRQ_COLS)
         m = prq["id"].astype(str) == str(rid)
         if not m.any() or prq[m].iloc[0]["status"] != ST_PRQ_PENDING:
-            flash("Đề xuất không còn ở trạng thái chờ duyệt.", "⚠️")
-            return
+            return False, "Đề xuất không còn ở trạng thái chờ duyệt"
         r = prq[m].iloc[0]
         lap = _read_csv_raw(F_LAP, LAP_COLS)
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -2675,8 +2748,7 @@ def approve_product(rid: int) -> None:
             tid = str(r["target_id"])
             tm = lap["id"].astype(str) == tid
             if not tm.any():
-                flash("Sản phẩm cần chỉnh sửa không còn trong kho, hãy từ chối yêu cầu này.", "⚠️")
-                return
+                return False, "Sản phẩm cần chỉnh sửa không còn trong kho"
             try:
                 changes = json.loads(r["changes"] or "{}")
             except ValueError:
@@ -2688,12 +2760,10 @@ def approve_product(rid: int) -> None:
             old_sku = str(lap[tm].iloc[0]["sku"])
             sku_changed = merged["sku"].upper() != old_sku.upper()
             if sku_changed and (lap[~tm]["sku"].str.upper() == merged["sku"].upper()).any():
-                flash(f"SKU {merged['sku']} đã tồn tại trong kho, hãy từ chối yêu cầu này.", "⚠️")
-                return
+                return False, f"SKU {merged['sku']} đã tồn tại trong kho"
             clash = find_same_product(merged, lap, exclude_id=tid)
             if clash is not None:
-                flash(f"Sau khi sửa sẽ trùng hoàn toàn với {clash['sku']}, không thể duyệt.", "⚠️")
-                return
+                return False, f"Sau khi sửa sẽ trùng hoàn toàn với {clash['sku']}"
             if src is not None and src.is_file():
                 IMG_DIR.mkdir(exist_ok=True)
                 merged["image"] = f"laptop_{tid}{src.suffix.lower()}"
@@ -2710,19 +2780,17 @@ def approve_product(rid: int) -> None:
                 if cm.any():
                     cmp_all.loc[cm, "sku"] = merged["sku"].upper()
                     write_csv(cmp_all, F_CMP)
-            for k, v in (("status", ST_PRQ_OK), ("reviewed_by", ss.user["username"]), ("reviewed_at", now_str), ("laptop_id", tid)):
+            for k, v in (("status", ST_PRQ_OK), ("reviewed_by", reviewer), ("reviewed_at", now_str), ("laptop_id", tid)):
                 prq.loc[m, k] = v
             write_csv(prq, F_PRQ)
             log = ("Duyệt chỉnh sửa", f"{r['sku']}: " + ", ".join(EDIT_LABELS.get(k, k) for k in changes), "")
             done_msg = (f"Đã cập nhật thông tin {r['sku']} trong kho.", "✅")
         else:
             if (lap["sku"].str.upper() == r["sku"].upper()).any():
-                flash(f"SKU {r['sku']} đã tồn tại trong kho, hãy từ chối đề xuất này.", "⚠️")
-                return
+                return False, f"SKU {r['sku']} đã tồn tại trong kho"
             clash = find_same_product(r, lap)
             if clash is not None:
-                flash(f"Đã có sản phẩm trùng hoàn toàn trong kho ({clash['sku']}), hãy từ chối đề xuất này.", "⚠️")
-                return
+                return False, f"Đã có sản phẩm trùng hoàn toàn trong kho ({clash['sku']})"
             new_id = _next_id(lap)
             price = new_price if new_price > 0 else int(float(r["price"]))
             img_name = f"laptop_{new_id}.jpg"
@@ -2737,13 +2805,28 @@ def approve_product(rid: int) -> None:
                 columns=LAP_COLS,
             )
             write_csv(pd.concat([lap, new_row], ignore_index=True), F_LAP)
-            for k, v in (("status", ST_PRQ_OK), ("reviewed_by", ss.user["username"]), ("reviewed_at", now_str), ("laptop_id", str(new_id)), ("price", str(price))):
+            for k, v in (("status", ST_PRQ_OK), ("reviewed_by", reviewer), ("reviewed_at", now_str), ("laptop_id", str(new_id)), ("price", str(price))):
                 prq.loc[m, k] = v
             write_csv(prq, F_PRQ)
             log = ("Duyệt sản phẩm", f"{r['sku']} → kho #{new_id}", price)
             done_msg = (f"Đã duyệt và đưa {r['sku']} vào kho (giá {vnd(price)}).", "✅")
-    add_log(ss.user["username"], log[0], "", r["submitted_by"], log[2], log[1])
-    flash(*done_msg)
+    add_log(actor or reviewer, log[0], "", r["submitted_by"], log[2], log[1])
+    return True, done_msg[0]
+
+
+
+
+def approve_product(rid: int) -> None:
+    if not _admin_only():
+        return
+    try:
+        new_price = int(ss.get(f"prq_price_{rid}") or 0)
+    except (TypeError, ValueError):
+        new_price = 0
+    ok, msg = _apply_prq(rid, ss.user["username"], new_price)
+    if not ok and any(w in msg for w in ("trùng", "tồn tại", "không còn trong kho")):
+        msg += ", hãy từ chối yêu cầu này"
+    flash(msg + ("" if ok else "."), "✅" if ok else "⚠️")
 
 
 def _pending_prq_ids() -> list[int]:
@@ -5494,7 +5577,7 @@ def staff_product_tab() -> None:
             f["series"] = s_clean
             done, msg = submit_product_request(f, up.getvalue() if up else None, up.name if up else "")
             if done:
-                flash(msg, "📨")
+                flash(msg, "⚡" if auto_approve_on() else "📨")
                 st.rerun()
             else:
                 st.error(msg)
@@ -5523,7 +5606,10 @@ def _opts(base: list[str], cur: str) -> list[str]:
 
 def staff_edit_tab() -> None:
     st.subheader("✏️ Xin cập nhật thông tin sản phẩm trong kho")
-    st.caption("Chọn sản phẩm, sửa các trường cần đổi rồi gửi. **Thông tin trong kho chưa thay đổi** cho đến khi Admin xem lại nội dung sau chỉnh sửa và duyệt.")
+    if auto_approve_on():
+        st.caption("⚡ Chế độ **duyệt tự động** đang bật: sửa xong là **cập nhật thẳng lên web**, không cần Admin duyệt. Nếu người khác vừa sửa cùng sản phẩm, hệ thống sẽ báo xung đột để bạn chọn sản phẩm khác.")
+    else:
+        st.caption("Chọn sản phẩm, sửa các trường cần đổi rồi gửi. **Thông tin trong kho chưa thay đổi** cho đến khi Admin xem lại nội dung sau chỉnh sửa và duyệt.")
     lap = load_laptops()
     if lap.empty:
         st.info("Kho chưa có sản phẩm.")
@@ -5538,6 +5624,13 @@ def staff_edit_tab() -> None:
     cur = lap[lap["sku"] == sku].iloc[0]
     lid = int(cur["id"])
     pend = read_csv(F_PRQ, PRQ_COLS)
+    auto = auto_approve_on()
+    cur_sig = _lap_sig(cur)
+    ss.setdefault(f"se_sig_{lid}", cur_sig)  # bản sản phẩm mà staff đang nhìn thấy khi mở form
+    stale = auto and ss[f"se_sig_{lid}"] != cur_sig
+    if stale:
+        st.error(_conflict_msg(lid))
+        st.button("🔄 Tải lại thông tin mới nhất", key=f"se_reload_{lid}", on_click=_se_reload_cb, args=(lid,))
     if ((pend["status"] == ST_PRQ_PENDING) & (pend["kind"] == "edit") & (pend["target_id"].astype(str) == str(lid))).any():
         st.info("Sản phẩm này đang có yêu cầu chỉnh sửa chờ Admin duyệt. Bạn vẫn có thể gửi thêm yêu cầu khác.")
     brands = _opts(["Apple", "Acer", "ASUS", "Dell", "Gigabyte", "HP", "Lenovo", "LG", "MSI"], str(cur["brand"]))
@@ -5568,7 +5661,7 @@ def staff_edit_tab() -> None:
         desc = st.text_area("Mô tả sản phẩm", value=str(cur["description"]), height=90, key=k + "desc")
         up = st.file_uploader("Ảnh mới (chỉ tải lên nếu muốn thay ảnh hiện tại)", type=["png", "jpg", "jpeg", "webp"], key=k + "img")
         reason = st.text_input("Lý do chỉnh sửa (bắt buộc)", placeholder="VD: Nhà sản xuất nâng RAM / cập nhật giá theo đợt nhập mới", key=k + "reason")
-        go_send = st.form_submit_button("📨 Gửi yêu cầu cập nhật cho Admin", type="primary")
+        go_send = st.form_submit_button("⚡ Cập nhật lên web" if auto else "📨 Gửi yêu cầu cập nhật cho Admin", type="primary", disabled=stale)
     if go_send:
         if not reason.strip():
             st.error("Vui lòng nhập lý do chỉnh sửa để Admin dễ xem xét.")
@@ -5584,9 +5677,10 @@ def staff_edit_tab() -> None:
                 base_price = int(cur["price"]) / (1 + (COLOR_RULES[cur_color][1] if cur_color else 0))
                 price = final_price(int(round(base_price)), color) if color in COLOR_RULES or color == "" else price
             new = {"sku": new_sku, "name": name, "brand": brand, "price": int(price), "cpu": cpu, "ram": ram, "gpu": gpu, "ssd": ssd, "screen": screen, "os": os_name, "description": desc}
-            done, msg = submit_edit_request(lid, new, up.getvalue() if up else None, reason.strip())
+            done, msg = submit_edit_request(lid, new, up.getvalue() if up else None, reason.strip(), ss.get(f"se_sig_{lid}", ""))
             if done:
-                flash(msg, "📨")
+                ss.pop(f"se_sig_{lid}", None)  # lần mở tiếp theo lấy bản mới nhất làm gốc
+                flash(msg, "⚡" if auto else "📨")
                 st.rerun()
             else:
                 st.error(msg)
@@ -5678,6 +5772,14 @@ def _prq_review_list() -> None:
 
 def admin_products_tab() -> None:
     prq = read_csv(F_PRQ, PRQ_COLS)
+    with st.container(border=True):
+        st.toggle("⚡ Duyệt tự động", value=auto_approve_on(), key="auto_approve_toggle", on_change=_auto_approve_cb,
+                  help="Bật: mọi thêm/sửa sản phẩm của staff cập nhật thẳng lên web, không cần duyệt.")
+        if auto_approve_on():
+            st.warning("Đang BẬT duyệt tự động: thay đổi của staff có hiệu lực ngay trên web. Nếu hai staff sửa chồng lên cùng một sản phẩm, người gửi sau sẽ nhận cảnh báo xung đột và phải chọn sản phẩm khác. "
+                       "Các yêu cầu đang chờ bên dưới vẫn cần bạn duyệt tay (tick chọn rồi duyệt hàng loạt).")
+        else:
+            st.caption("Đang tắt: staff gửi yêu cầu và chờ bạn duyệt.")
     _today = date.today().strftime("%Y-%m-%d")
     stat_cards([
         {"label": "Chờ duyệt", "value": int((prq["status"] == ST_PRQ_PENDING).sum()), "icon": "📥", "tone": "amber", "hero": True, "sub": "yêu cầu từ staff"},
